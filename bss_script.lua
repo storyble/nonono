@@ -26,9 +26,12 @@ local PathfindingService = game:GetService("PathfindingService")
 local RunService = game:GetService("RunService")
 local TweenService = game:GetService("TweenService")
 local UserInputService = game:GetService("UserInputService")
-local VirtualInputManager = game:GetService("VirtualInputManager")
-local VirtualUser = game:GetService("VirtualUser")
-local CoreGui = game:GetService("CoreGui")
+local VirtualInputManager = select(2, pcall(function() return game:GetService("VirtualInputManager") end))
+if typeof(VirtualInputManager) ~= "Instance" then VirtualInputManager = nil end
+local VirtualUser = select(2, pcall(function() return game:GetService("VirtualUser") end))
+if typeof(VirtualUser) ~= "Instance" then VirtualUser = nil end
+local CoreGui = select(2, pcall(function() return game:GetService("CoreGui") end))
+if typeof(CoreGui) ~= "Instance" then CoreGui = nil end
 
 local LocalPlayer = Players.LocalPlayer
 
@@ -803,11 +806,43 @@ end)
 --// РУССКИЙ ИНТЕРФЕЙС НА 3 ВКЛАДКИ (XEON)
 --// =========================================================================
 local function CreateUI()
-    local parentGui = (gethui and gethui()) or CoreGui
     local screen = Instance.new("ScreenGui")
     screen.Name = "BSS_AutoFarm_NoNoclip"
     screen.ResetOnSpawn = false
-    screen.Parent = parentGui
+    screen.IgnoreGuiInset = true
+    screen.DisplayOrder = 999999
+    screen.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+
+    local mounted = false
+    local candidates = {}
+    if type(gethui) == "function" then
+        local ok, res = pcall(gethui)
+        if ok and typeof(res) == "Instance" then
+            table.insert(candidates, res)
+        end
+    end
+    if CoreGui then
+        table.insert(candidates, CoreGui)
+    end
+    local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui") or LocalPlayer:WaitForChild("PlayerGui", 5)
+    if pg then
+        table.insert(candidates, pg)
+    end
+
+    for _, parentGui in ipairs(candidates) do
+        local ok = pcall(function()
+            screen.Parent = parentGui
+        end)
+        if ok and screen.Parent == parentGui then
+            mounted = true
+            break
+        end
+    end
+
+    if not mounted then
+        warn("[BSS] Не удалось примонтировать ScreenGui ни в gethui, ни в CoreGui, ни в PlayerGui")
+        return
+    end
     State.GUI = screen
 
     local Theme = {
@@ -1104,4 +1139,7 @@ local function Cleanup()
 end
 
 if getgenv then getgenv().__BSS_SUITE_CLEANUP = Cleanup end
-CreateUI()
+local uiOk, uiErr = pcall(CreateUI)
+if not uiOk then
+    warn("[BSS] Ошибка создания UI: " .. tostring(uiErr))
+end
