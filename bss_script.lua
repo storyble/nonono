@@ -326,12 +326,17 @@ end
 --// =========================================================================
 local Movement = {}
 
+local _groundRayParams = RaycastParams.new()
+_groundRayParams.FilterType = Enum.RaycastFilterType.Exclude
+local _groundRayChar = nil
+
 function Movement.HasGroundAt(pos)
     if not IsAlive() then return false end
-    local params = RaycastParams.new()
-    params.FilterType = Enum.RaycastFilterType.Exclude
-    params.FilterDescendantsInstances = { State.Character }
-    local result = Workspace:Raycast(pos + Vector3.new(0, 6, 0), Vector3.new(0, -28, 0), params)
+    if _groundRayChar ~= State.Character then
+        _groundRayChar = State.Character
+        _groundRayParams.FilterDescendantsInstances = { State.Character }
+    end
+    local result = Workspace:Raycast(pos + Vector3.new(0, 6, 0), Vector3.new(0, -28, 0), _groundRayParams)
     return result ~= nil
 end
 
@@ -2253,26 +2258,33 @@ task.spawn(function()
 
                             local movedToToken = false
                             if Config.CollectTokens then
-                                local token = WorldQuery.GetBestToken(fieldPart, Config.TokenRadius)
-                                if token then
+                                -- Непрерывная цепочка токенов без возврата в главный цикл между каждым токеном
+                                local chainLimit = Config.FastTokenCollect and 14 or 1
+                                local chainStart = os.clock()
+                                for _ = 1, chainLimit do
+                                    if not (State.Running and IsAnyModeActive() and IsAlive()) then break end
+                                    if Config.FastTokenCollect and (os.clock() - chainStart) > 2.2 then break end
+                                    local token = WorldQuery.GetBestToken(fieldPart, Config.TokenRadius)
+                                    if not token then break end
+                                    movedToToken = true
                                     State.Status = statusTag .. "Сбор токена (" .. activeFieldName .. ")"
                                     local got = Movement.MoveToPointDirect(
                                         token.Position,
-                                        Config.FastTokenCollect and 1.15 or 1.8,
-                                        Config.FastTokenCollect and 4.2 or 3.0,
+                                        Config.FastTokenCollect and 0.95 or 1.8,
+                                        Config.FastTokenCollect and 2.6 or 3.0,
                                         function() return (not token) or (not token.Parent) or token.Transparency >= 0.85 end,
-                                        Config.FastTokenCollect and 0.02 or 0.06
+                                        Config.FastTokenCollect and 0.015 or 0.06
                                     )
+                                    -- Сразу помечаем токен в игнор, чтобы не стоять и не целиться в него повторно, пока сервер его удаляет
+                                    State.IgnoredTokens[token] = os.clock() + (got and 1.4 or 2.5)
                                     if got or not token.Parent then
                                         State.TokensCollected = State.TokensCollected + 1
-                                    else
-                                        State.IgnoredTokens[token] = os.clock() + 2.5
                                     end
-                                    movedToToken = true
-                                    if Config.FastTokenCollect then
-                                        task.wait()
-                                        continue
+                                    if Config.FastTokenCollect and Config.AutoConvert then
+                                        local cp, ccap = GetPollenAndCapacity()
+                                        if (cp / ccap) >= Config.ConvertThreshold then break end
                                     end
+                                    -- Без task.wait(): сразу отдаём следующий MoveTo на текущем кадре
                                 end
                             end
 
