@@ -232,6 +232,7 @@ local State = {
     BossCooldowns     = {},
     LastNPCClaimTick  = {},
     LastNPCTakeTick   = {},
+    LastQuestLogText  = "",
     -- Статистика
     SessionStart      = os.clock(),
     StartHoney        = nil,
@@ -1324,6 +1325,10 @@ function QuestSystem.ScanActiveQuests()
         end
         State.QuestSummaryText = table.concat(preview, " | ")
     end
+    if State.QuestSummaryText ~= State.LastQuestLogText then
+        State.LastQuestLogText = State.QuestSummaryText
+        print("[BSS Quest Scan] " .. State.QuestSummaryText)
+    end
     return quests
 end
 
@@ -1435,6 +1440,8 @@ local function TryTriggerInteract(npcModel)
                 pcall(firesignal, actBtn.MouseButton1Click)
                 pcall(firesignal, actBtn.Activated)
             end
+        else
+            warn("[BSS Quest] ScreenGui.ActivateButton не виден рядом с NPC")
         end
     end
     -- 3. Клавиша E через VirtualInputManager
@@ -1922,6 +1929,7 @@ task.spawn(function()
                     elseif questAction.action == "field" and questAction.field then
                         activeFieldName = questAction.field
                         State.QuestStatus = "Фарм для квеста: " .. activeFieldName
+                        State.Status = "[Квест] Поле: " .. activeFieldName
                         if questAction.useGoo and (os.clock() - State.LastConsumableTick) >= 20 then
                             local r = GetRemote(GamePaths.UseItemRemote)
                             if r and r:IsA("RemoteEvent") then
@@ -1946,15 +1954,16 @@ task.spawn(function()
                     continue
                 end
 
-                -- Если включены только квесты (без AutoFarm) и нет активной задачи на поле — не уходим в SelectedField
-                if (not Config.AutoFarm) and Config.AutoQuests and (not questAction) then
-                    State.Status = State.QuestStatus
+                -- Если включён AutoQuests и нет активной задачи (ждём квест / ретрай NPC) —
+                -- НЕ сваливаемся молча в фарм SelectedField!
+                if Config.AutoQuests and (not questAction) then
+                    State.Status = "[Квест] " .. tostring(State.QuestStatus)
                     task.wait(0.5)
                     continue
                 end
 
-                -- 3) Охота на ростки (Auto Sprouts)
-                local sprout = Config.AutoSprouts and WorldQuery.FindNearestSprout() or nil
+                -- 3) Охота на ростки (Auto Sprouts) — не перебивает активную задачу квеста
+                local sprout = (Config.AutoSprouts and (not questAction)) and WorldQuery.FindNearestSprout() or nil
                 if sprout then
                     local sPos = Movement.GetGroundPointNear(sprout.pos, 4)
                     if (State.RootPart.Position - sPos).Magnitude > 22 then
@@ -2483,7 +2492,15 @@ local function CreateUI()
     --// Вкладка 2: Квесты и Боссы
     local qbPage = CreateTab("Квесты/Боссы", 138)
     AddSectionLabel(qbPage, "Авто-квесты (чтение задач из UI)")
-    AddToggle(qbPage, "Включить авто-квесты", Config, "AutoQuests")
+    AddToggle(qbPage, "Включить авто-квесты", Config, "AutoQuests", function(on)
+        if on then
+            State.LastQuestScanTick = 0
+            table.clear(State.LastNPCTakeTick)
+            table.clear(State.LastNPCClaimTick)
+            State.QuestStatus = "Сканирую квесты..."
+            State.Status = "Авто-квест: запуск..."
+        end
+    end)
     AddToggle(qbPage, "Авто-взятие новых квестов", Config, "AutoTakeQuests")
     AddToggle(qbPage, "Сдавать только готовые квесты", Config, "AutoClaimQuests")
     local questStatusLbl = AddSectionLabel(qbPage, "Квесты: " .. State.QuestSummaryText, Theme.Muted)
