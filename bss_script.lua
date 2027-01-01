@@ -256,6 +256,10 @@ local function IsAlive()
         and State.RootPart ~= nil
 end
 
+local function IsAnyModeActive()
+    return Config.AutoFarm or Config.AutoQuests or Config.AutoBosses
+end
+
 --// =========================================================================
 --// БЕЗОПАСНЫЙ ПОИСК ОБЪЕКТОВ И REMOTES
 --// =========================================================================
@@ -1172,44 +1176,57 @@ function QuestSystem.ClassifyObjective(text, cur, target)
     return obj
 end
 
--- Чтение активных квестов из PlayerGui (ScreenGui.Menus.Children.Quests)
+local function StripRichText(s)
+    if not s then return "" end
+    return (string.gsub(s, "<[^>]+>", ""))
+end
+
+local function IsTaskLineText(txt)
+    local low = string.lower(txt or "")
+    return (string.find(txt, "/", 1, true) ~= nil)
+        or string.find(low, "collect ", 1, true) ~= nil
+        or string.find(low, "defeat ", 1, true) ~= nil
+        or string.find(low, "convert ", 1, true) ~= nil
+        or string.find(low, "gather ", 1, true) ~= nil
+        or string.find(low, "use ", 1, true) ~= nil
+        or string.find(low, "complete", 1, true) ~= nil
+        or string.find(low, "pollen", 1, true) ~= nil
+end
+
+-- Чтение активных квестов из PlayerGui (работает даже если вкладка Quests свернута)
 function QuestSystem.ScanActiveQuests()
     local container = FindQuestsContainer()
     if not container then
         State.ActiveQuests = {}
-        State.QuestSummaryText = "Панель Quests не найдена (открой квесты / проверь F9)"
+        State.QuestSummaryText = "Панель Quests не найдена (нажми Дамп F9)"
         return {}
     end
 
     local quests = {}
-    local content = container:FindFirstChild("Content") or container
-    local holder = content:FindFirstChildWhichIsA("ScrollingFrame") or content
+    local holder = container:FindFirstChildWhichIsA("ScrollingFrame", true) or container
 
+    -- Попытка 1: группировка по дочерним карточкам внутри ScrollingFrame
     for _, box in ipairs(holder:GetChildren()) do
-        if box:IsA("Frame") or box:IsA("GuiObject") then
+        if box:IsA("GuiObject") then
             local labels = {}
             for _, d in ipairs(box:GetDescendants()) do
-                if d:IsA("TextLabel") and d.Visible and d.Text and d.Text ~= "" then
-                    table.insert(labels, d.Text)
+                if d:IsA("TextLabel") and d.Text and d.Text ~= "" then
+                    local clean = StripRichText(d.Text)
+                    if clean ~= "" then
+                        table.insert(labels, clean)
+                    end
                 end
             end
             if #labels > 0 then
                 local title = labels[1]
-                local npcName = nil
+                local npcName = MatchNPCName(box.Name)
                 local tasks = {}
                 local allDone = true
                 local hasTask = false
 
                 for _, txt in ipairs(labels) do
                     if not npcName then npcName = MatchNPCName(txt) end
-                    local low = string.lower(txt)
-                    local isTaskLine = (string.find(txt, "/", 1, true) ~= nil)
-                        or string.find(low, "collect ", 1, true)
-                        or string.find(low, "defeat ", 1, true)
-                        or string.find(low, "convert ", 1, true)
-                        or string.find(low, "use ", 1, true)
-                        or string.find(low, "complete", 1, true)
-                    if isTaskLine then
+                    if IsTaskLineText(txt) then
                         hasTask = true
                         local cur, tgt = ParseProgressFromText(txt)
                         local obj = QuestSystem.ClassifyObjective(txt, cur, tgt)
@@ -1227,6 +1244,33 @@ function QuestSystem.ScanActiveQuests()
                     })
                 end
             end
+        end
+    end
+
+    -- Попытка 2 (резервная): плоский скан всех TextLabel в container, если карточки глубже/иначе устроены
+    if #quests == 0 then
+        local fallbackTasks = {}
+        local fallbackNPC = nil
+        local allDone = true
+        for _, d in ipairs(container:GetDescendants()) do
+            if d:IsA("TextLabel") and d.Text and d.Text ~= "" then
+                local clean = StripRichText(d.Text)
+                if not fallbackNPC then fallbackNPC = MatchNPCName(clean) end
+                if IsTaskLineText(clean) then
+                    local cur, tgt = ParseProgressFromText(clean)
+                    local obj = QuestSystem.ClassifyObjective(clean, cur, tgt)
+                    if not obj.done then allDone = false end
+                    table.insert(fallbackTasks, obj)
+                end
+            end
+        end
+        if #fallbackTasks > 0 then
+            table.insert(quests, {
+                title = fallbackNPC or "Активные задачи",
+                npc = fallbackNPC,
+                tasks = fallbackTasks,
+                complete = allDone,
+            })
         end
     end
 
@@ -1258,6 +1302,43 @@ function QuestSystem.ScanActiveQuests()
     return quests
 end
 
+function QuestSystem.DumpDebugToConsole()
+    local container = FindQuestsContainer()
+    print("=== [BSS DEBUG] QUESTS & MONSTERS ===")
+    if container then
+        print("[Quests container]: " .. container:GetFullName())
+        local count = 0
+        for _, d in ipairs(container:GetDescendants()) do
+            if d:IsA("TextLabel") and d.Text and d.Text ~= "" then
+                count = count + 1
+                if count <= 60 then
+                    print(string.format("  [Q:%d] %s = %q", count, d.Name, StripRichText(d.Text)))
+                end
+            end
+        end
+        print("[Quests TextLabels total]: " .. tostring(count))
+    else
+        warn("[Quests container] NOT FOUND in PlayerGui")
+    end
+    local mFolder = GetFolder(Workspace, GamePaths.MonstersFolder)
+    if mFolder then
+        local names = {}
+        for _, m in ipairs(mFolder:GetChildren()) do table.insert(names, m.Name) end
+        print("[Workspace.Monsters (" .. #names .. ")]: " .. table.concat(names, ", "))
+    else
+        warn("[Workspace.Monsters] NOT FOUND")
+    end
+    local nFolder = GetFolder(Workspace, GamePaths.NPCsFolder)
+    if nFolder then
+        local names = {}
+        for _, n in ipairs(nFolder:GetChildren()) do table.insert(names, n.Name) end
+        print("[Workspace.NPCs (" .. #names .. ")]: " .. table.concat(names, ", "))
+    else
+        warn("[Workspace.NPCs] NOT FOUND")
+    end
+    print("=====================================")
+end
+
 function QuestSystem.FindNPCPosition(npcName)
     if not npcName then return nil end
     local lowTarget = string.lower(npcName)
@@ -1284,7 +1365,7 @@ function QuestSystem.InteractNPC(npcName)
     local pos = QuestSystem.FindNPCPosition(npcName)
     if not pos then return false end
     State.Status = "Квест готов -> к " .. tostring(npcName)
-    local arrived = Movement.PathfindTo(pos, function() return (not Config.AutoFarm) or (not Config.AutoQuests) end, 9.0, 4)
+    local arrived = Movement.PathfindTo(pos, function() return (not IsAnyModeActive()) or (not Config.AutoQuests) end, 9.0, 4)
     if arrived and VirtualInputManager then
         for _ = 1, 3 do
             pcall(function()
@@ -1353,8 +1434,10 @@ function BossSystem.FindAliveMonster(matchName)
     local best, bestRoot, bestDist = nil, nil, math.huge
     for _, mob in ipairs(folder:GetChildren()) do
         if string.find(string.lower(mob.Name), low, 1, true) then
+            local hum = mob:FindFirstChildOfClass("Humanoid")
+            local alive = (not hum) or hum.Health > 0
             local root = mob:FindFirstChild("HumanoidRootPart") or (mob:IsA("Model") and mob.PrimaryPart) or mob:FindFirstChildWhichIsA("BasePart")
-            if root and root.Parent then
+            if alive and root and root.Parent then
                 local d = IsAlive() and (root.Position - State.RootPart.Position).Magnitude or 0
                 if d < bestDist then
                     best, bestRoot, bestDist = mob, root, d
@@ -1368,6 +1451,8 @@ end
 
 function BossSystem.FindTargetBoss()
     if not Config.AutoBosses then return nil end
+    local folder = GetFolder(Workspace, GamePaths.MonstersFolder)
+    local totalMobs = folder and #folder:GetChildren() or 0
     local now = os.clock()
     for bossName, enabled in pairs(Config.BossList) do
         if enabled then
@@ -1380,6 +1465,11 @@ function BossSystem.FindTargetBoss()
                 end
             end
         end
+    end
+    if not folder then
+        State.BossStatus = "Папка Monsters не найдена (F9)"
+    else
+        State.BossStatus = string.format("Босс не заспавнен (мобов: %d)", totalMobs)
     end
     return nil
 end
@@ -1397,11 +1487,11 @@ function BossSystem.EngageMonster(target, labelPrefix)
     if (State.RootPart.Position - target.root.Position).Magnitude > (orbitR + 18) then
         State.Status = string.format("%s: путь к %s", prefix, target.name)
         Movement.PathfindTo(target.root.Position, function()
-            return (not Config.AutoFarm) or (not target.model.Parent)
+            return (not IsAnyModeActive()) or (not target.model.Parent)
         end, orbitR + 6, 4)
     end
 
-    while State.Running and Config.AutoFarm and IsAlive() and target.model.Parent and target.root.Parent do
+    while State.Running and IsAnyModeActive() and IsAlive() and target.model.Parent and target.root.Parent do
         if (os.clock() - fightStart) > maxFightTime then break end
         if Config.LowHPRetreat and State.Humanoid.MaxHealth > 0 and (State.Humanoid.Health / State.Humanoid.MaxHealth) < Config.MinHealthPercent then
             break
@@ -1429,7 +1519,7 @@ function BossSystem.EngageMonster(target, labelPrefix)
         end
         local lootEnd = os.clock() + (Config.BossLootSeconds or 5.0)
         local fakeField = { Position = lastPos, Size = Vector3.new(40, 4, 40) }
-        while State.Running and Config.AutoFarm and IsAlive() and os.clock() < lootEnd do
+        while State.Running and IsAnyModeActive() and IsAlive() and os.clock() < lootEnd do
             local token = WorldQuery.GetBestToken(fakeField, 42)
             if token then
                 State.Status = string.format("%s: сбор лута (%s)", prefix, target.name)
@@ -1521,7 +1611,7 @@ end))
 -- Независимый поток взмахов инструментом
 task.spawn(function()
     while State.Running do
-        if Config.AutoFarm and Config.AutoTool and IsAlive() then
+        if IsAnyModeActive() and Config.AutoTool and IsAlive() then
             Actions.UseTool()
         end
         task.wait(Config.ToolDelay)
@@ -1564,7 +1654,7 @@ task.spawn(function()
             continue
         end
 
-        if Config.AutoFarm and IsAlive() then
+        if IsAnyModeActive() and IsAlive() then
             -- Сброс игнорируемых токенов при смене поля
             if State.LastFieldName ~= Config.SelectedField then
                 State.LastFieldName = Config.SelectedField
@@ -1586,7 +1676,7 @@ task.spawn(function()
                     local hive = WorldQuery.FindOwnedHive()
                     local hivePos = WorldQuery.GetHiveStandPosition(hive)
                     if hivePos then
-                        Movement.PathfindTo(hivePos, function() return not Config.AutoFarm end, 9.0, 3)
+                        Movement.PathfindTo(hivePos, function() return not IsAnyModeActive() end, 9.0, 3)
                     end
                     task.wait(1.0)
                     continue
@@ -1601,14 +1691,14 @@ task.spawn(function()
                 local hive = WorldQuery.FindOwnedHive()
                 local hivePos = WorldQuery.GetHiveStandPosition(hive)
                 if hivePos then
-                    local reached = Movement.PathfindTo(hivePos, function() return not Config.AutoFarm end, 8.5, 4)
+                    local reached = Movement.PathfindTo(hivePos, function() return not IsAnyModeActive() end, 8.5, 4)
                     if reached and IsAlive() then
                         Actions.TriggerConvert()
                         local convStart = os.clock()
                         local lastPollen = pollen
                         local lastDropTime = convStart
 
-                        while State.Running and Config.AutoFarm and IsAlive() do
+                        while State.Running and IsAnyModeActive() and IsAlive() do
                             if TryEvadeMobs() then break end
                             local curP, curCap = GetPollenAndCapacity()
                             if curP <= 5 or (curP / curCap) < 0.02 then
@@ -1659,7 +1749,7 @@ task.spawn(function()
                         State.QuestStatus = "Конвертация для квеста"
                         local hive = WorldQuery.FindOwnedHive()
                         local hivePos = WorldQuery.GetHiveStandPosition(hive)
-                        if hivePos and Movement.PathfindTo(hivePos, function() return (not Config.AutoFarm) or (not Config.AutoQuests) end, 8.5, 4) then
+                        if hivePos and Movement.PathfindTo(hivePos, function() return (not IsAnyModeActive()) or (not Config.AutoQuests) end, 8.5, 4) then
                             Actions.TriggerConvert()
                             task.wait(3.0)
                         end
@@ -1695,13 +1785,20 @@ task.spawn(function()
                     continue
                 end
 
+                -- Если включены только боссы (без AutoFarm и AutoQuests) и босс не заспавнен — не уходим фармить поле
+                if (not Config.AutoFarm) and (not Config.AutoQuests) and Config.AutoBosses then
+                    State.Status = State.BossStatus
+                    task.wait(0.5)
+                    continue
+                end
+
                 -- 3) Охота на ростки (Auto Sprouts)
                 local sprout = Config.AutoSprouts and WorldQuery.FindNearestSprout() or nil
                 if sprout then
                     local sPos = Movement.GetGroundPointNear(sprout.pos, 4)
                     if (State.RootPart.Position - sPos).Magnitude > 22 then
                         State.Status = "Иду к ростку (Sprout)"
-                        Movement.PathfindTo(sPos, function() return (not Config.AutoFarm) or (not Config.AutoSprouts) end, 10, 4)
+                        Movement.PathfindTo(sPos, function() return (not IsAnyModeActive()) or (not Config.AutoSprouts) end, 10, 4)
                     else
                         Actions.TryPlaceSprinkler(sPos)
                         if Config.AutoConsumables and (os.clock() - State.LastConsumableTick) >= Config.ConsumableInterval then
@@ -1738,7 +1835,7 @@ task.spawn(function()
 
                         if (State.RootPart.Position - fieldPos).Magnitude > maxHalf then
                             State.Status = "Путь к полю: " .. activeFieldName
-                            local arrived = Movement.PathfindTo(fieldPos, function() return not Config.AutoFarm end, 10, 4)
+                            local arrived = Movement.PathfindTo(fieldPos, function() return not IsAnyModeActive() end, 10, 4)
                             if arrived then
                                 Actions.TryPlaceSprinkler(fieldPart.Position)
                             end
@@ -2252,6 +2349,19 @@ local function CreateUI()
     scanBtn.MouseButton1Click:Connect(function()
         QuestSystem.ScanActiveQuests()
         questStatusLbl.Text = "Квесты: " .. State.QuestSummaryText
+    end)
+    local dumpBtn = Instance.new("TextButton")
+    dumpBtn.Size = UDim2.new(1, -4, 0, 30)
+    dumpBtn.BackgroundColor3 = Theme.Inactive
+    dumpBtn.Text = "Дамп квестов и мобов в консоль (F9)"
+    dumpBtn.TextColor3 = Theme.Text
+    dumpBtn.Font = Enum.Font.GothamBold
+    dumpBtn.TextSize = 12
+    dumpBtn.Parent = qbPage
+    Instance.new("UICorner", dumpBtn).CornerRadius = UDim.new(0, 6)
+    dumpBtn.MouseButton1Click:Connect(function()
+        QuestSystem.DumpDebugToConsole()
+        questStatusLbl.Text = "Квесты: дамп отправлен в консоль (F9)"
     end)
 
     --// Вкладка 3: Магазин
