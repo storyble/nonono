@@ -1311,12 +1311,13 @@ function QuestSystem.ScanActiveQuests()
             local detail = ""
             for _, t in ipairs(q.tasks) do
                 if not t.done then
+                    local prog = (t.cur and t.target) and string.format(" (%s/%s)", FormatNumber(t.cur), FormatNumber(t.target)) or ""
                     if t.kind == "mob" and t.mobInfo then
-                        detail = " -> моб " .. t.mobInfo.monster
+                        detail = " -> моб " .. t.mobInfo.monster .. prog
                     elseif t.field then
-                        detail = " -> " .. t.field
+                        detail = " -> " .. t.field .. prog
                     elseif t.kind == "convert" then
-                        detail = " -> конверт."
+                        detail = " -> конверт." .. prog
                     end
                     break
                 end
@@ -1546,7 +1547,7 @@ function QuestSystem.GetNextAction()
                     elseif t.kind == "convert" then
                         return { action = "convert", title = q.title, raw = t.raw }
                     elseif t.field then
-                        return { action = "field", field = t.field, useGoo = t.useGoo, title = q.title, raw = t.raw }
+                        return { action = "field", field = t.field, useGoo = t.useGoo, npc = q.npc, title = q.title, raw = t.raw }
                     elseif t.kind == "token" then
                         return { action = "field", field = Config.SelectedField, useGoo = t.useGoo, title = q.title, raw = t.raw }
                     end
@@ -2016,11 +2017,15 @@ task.spawn(function()
                                 Actions.UseFieldConsumables(pollen / cap)
                             end
 
+                            local statusTag = (questAction and questAction.action == "field")
+                                and string.format("[Квест: %s] ", tostring(questAction.npc or questAction.title or "активный"))
+                                or ""
+
                             local movedToToken = false
                             if Config.CollectTokens then
                                 local token = WorldQuery.GetBestToken(fieldPart, Config.TokenRadius)
                                 if token then
-                                    State.Status = "Сбор токена"
+                                    State.Status = statusTag .. "Сбор токена (" .. activeFieldName .. ")"
                                     local got = Movement.MoveToPointDirect(token.Position, 1.8, 3.0)
                                     if got or not token.Parent then
                                         State.TokensCollected = State.TokensCollected + 1
@@ -2032,7 +2037,7 @@ task.spawn(function()
                             end
 
                             if not movedToToken then
-                                State.Status = "Фарм: " .. activeFieldName .. " (" .. Config.FarmPattern .. ")"
+                                State.Status = statusTag .. "Фарм: " .. activeFieldName .. " (" .. Config.FarmPattern .. ")"
                                 Movement.MoveToPointDirect(GetNextFarmPoint(fieldPart), 2.0, 3.2)
                             end
                         end
