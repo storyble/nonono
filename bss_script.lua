@@ -34,6 +34,10 @@ local CoreGui = select(2, pcall(function() return game:GetService("CoreGui") end
 if typeof(CoreGui) ~= "Instance" then CoreGui = nil end
 local HttpService = select(2, pcall(function() return game:GetService("HttpService") end))
 if typeof(HttpService) ~= "Instance" then HttpService = nil end
+local TeleportService = select(2, pcall(function() return game:GetService("TeleportService") end))
+if typeof(TeleportService) ~= "Instance" then TeleportService = nil end
+local GuiService = select(2, pcall(function() return game:GetService("GuiService") end))
+if typeof(GuiService) ~= "Instance" then GuiService = nil end
 
 local LocalPlayer = Players.LocalPlayer
 
@@ -46,6 +50,7 @@ local GamePaths = {
     CollectiblesFolder = "Collectibles",         -- FILL/VERIFY: Workspace.Collectibles
     HiveFolder         = "Honeycombs",           -- FILL/VERIFY: Workspace.Honeycombs
     MonstersFolder     = "Monsters",             -- FILL/VERIFY: Workspace.Monsters
+    SproutsFolder      = "Sprouts",              -- FILL/VERIFY: Workspace.Sprouts
 
     -- Статы игрока (LocalPlayer)
     CoreStatsFolder    = "CoreStats",            -- FILL/VERIFY: LocalPlayer.CoreStats
@@ -58,6 +63,7 @@ local GamePaths = {
     ToolCollectRemote  = "ToolCollect",          -- FILL/VERIFY: Events.ToolCollect
     MakeHoneyRemote    = "PlayerHiveCommand",    -- FILL/VERIFY: Events.PlayerHiveCommand
     SprinklerRemote    = "PlayerActivesCommand", -- FILL/VERIFY: Events.PlayerActivesCommand
+    UseItemRemote      = "PlayerActivesCommand", -- FILL/VERIFY: Events.PlayerActivesCommand ({ Name = item })
     ToyEventRemote     = "ToyEvent",             -- FILL/VERIFY: Events.ToyEvent
     ClaimHiveRemote    = "ClaimHive",            -- FILL/VERIFY: Events.ClaimHive
     ShopPurchaseRemote = "ItemPackageEvent",     -- FILL/VERIFY: Events.ItemPackageEvent ("Purchase", {Type = ...})
@@ -80,6 +86,19 @@ local Config = {
     CollectTokens        = true,
     TokenRadius          = 55,          -- 35 | 50 | 65 | 80
     PrioritizeRare       = true,
+    AutoSprouts          = false,
+    AutoConsumables      = false,
+    ConsumableInterval   = 180,         -- сек между применением бафов
+    ConsumablesList = {
+        ["Gumdrops"]        = false,
+        ["Field Dice"]      = false,
+        ["Red Extract"]     = false,
+        ["Blue Extract"]    = false,
+        ["Glue"]            = false,
+        ["Oil"]             = false,
+        ["Enzymes"]         = false,
+        ["Micro-Converter"] = false,
+    },
 
     -- Мобы (Убегание)
     AvoidMonsters        = true,
@@ -120,6 +139,7 @@ local Config = {
     PathTimeout          = 35,
     StuckThreshold       = 1.0,
     AntiAFK              = true,
+    AutoReconnect        = false,
     WebhookEnabled       = false,
     WebhookUrl           = "",
     WebhookInterval      = 600,
@@ -148,9 +168,10 @@ local State = {
     OrigWalkSpeed     = 16,
     OrigJumpPower     = 50,
     OwnedHive         = nil,
-    LastDispenserTick = 0,
-    LastWealthTick    = 0,
-    LastWebhookTick   = 0,
+    LastDispenserTick  = 0,
+    LastWealthTick     = 0,
+    LastConsumableTick = 0,
+    LastWebhookTick    = 0,
     LastHiveTryTick   = 0,
     LastShopTick      = 0,
     LastSprinklerTick = 0,
@@ -713,24 +734,30 @@ local function SaveConfig()
             AutoConvert      = Config.AutoConvert,
             ConvertThreshold = Config.ConvertThreshold,
             AutoTool         = Config.AutoTool,
-            AutoSprinkler    = Config.AutoSprinkler,
-            CollectTokens    = Config.CollectTokens,
-            TokenRadius      = Config.TokenRadius,
-            PrioritizeRare   = Config.PrioritizeRare,
-            AvoidMonsters    = Config.AvoidMonsters,
-            JumpOnEvade      = Config.JumpOnEvade,
-            AutoClaimHive    = Config.AutoClaimHive,
-            LowHPRetreat     = Config.LowHPRetreat,
-            AutoWealthClock  = Config.AutoWealthClock,
-            AutoDispensers   = Config.AutoDispensers,
-            WalkSpeedEnabled = Config.WalkSpeedEnabled,
-            WalkSpeed        = Config.WalkSpeed,
-            JumpPowerEnabled = Config.JumpPowerEnabled,
-            JumpPower        = Config.JumpPower,
-            AntiAFK          = Config.AntiAFK,
-            WebhookEnabled   = Config.WebhookEnabled,
-            WebhookUrl       = Config.WebhookUrl,
-            BuyList          = Config.BuyList,
+            AutoSprinkler      = Config.AutoSprinkler,
+            CollectTokens      = Config.CollectTokens,
+            TokenRadius        = Config.TokenRadius,
+            PrioritizeRare     = Config.PrioritizeRare,
+            AutoSprouts        = Config.AutoSprouts,
+            AutoConsumables    = Config.AutoConsumables,
+            ConsumableInterval = Config.ConsumableInterval,
+            ConsumablesList    = Config.ConsumablesList,
+            AvoidMonsters      = Config.AvoidMonsters,
+            MobSafeDistance    = Config.MobSafeDistance,
+            JumpOnEvade        = Config.JumpOnEvade,
+            AutoClaimHive      = Config.AutoClaimHive,
+            LowHPRetreat       = Config.LowHPRetreat,
+            AutoWealthClock    = Config.AutoWealthClock,
+            AutoDispensers     = Config.AutoDispensers,
+            WalkSpeedEnabled   = Config.WalkSpeedEnabled,
+            WalkSpeed          = Config.WalkSpeed,
+            JumpPowerEnabled   = Config.JumpPowerEnabled,
+            JumpPower          = Config.JumpPower,
+            AntiAFK            = Config.AntiAFK,
+            AutoReconnect      = Config.AutoReconnect,
+            WebhookEnabled     = Config.WebhookEnabled,
+            WebhookUrl         = Config.WebhookUrl,
+            BuyList            = Config.BuyList,
         }
         writefile(CONFIG_FILE, HttpService:JSONEncode(data))
     end)
@@ -753,6 +780,12 @@ local function LoadConfig()
                     Config.BuyList[item] = flag
                 end
             end
+        elseif k == "ConsumablesList" and type(v) == "table" then
+            for item, flag in pairs(v) do
+                if Config.ConsumablesList[item] ~= nil and type(flag) == "boolean" then
+                    Config.ConsumablesList[item] = flag
+                end
+            end
         elseif Config[k] ~= nil and type(Config[k]) == type(v) then
             Config[k] = v
         end
@@ -770,6 +803,7 @@ local function RunDiagnostics()
         { "Workspace." .. GamePaths.CollectiblesFolder, GetFolder(Workspace, GamePaths.CollectiblesFolder) ~= nil },
         { "Workspace." .. GamePaths.HiveFolder,         GetFolder(Workspace, GamePaths.HiveFolder) ~= nil },
         { "Workspace." .. GamePaths.MonstersFolder,     GetFolder(Workspace, GamePaths.MonstersFolder) ~= nil },
+        { "Workspace." .. GamePaths.SproutsFolder,      GetFolder(Workspace, GamePaths.SproutsFolder) ~= nil },
         { "CoreStats",                                  LocalPlayer:FindFirstChild(GamePaths.CoreStatsFolder) ~= nil },
         { "Remote:" .. GamePaths.ToolCollectRemote,     GetRemote(GamePaths.ToolCollectRemote) ~= nil },
         { "Remote:" .. GamePaths.MakeHoneyRemote,       GetRemote(GamePaths.MakeHoneyRemote) ~= nil },
@@ -795,6 +829,66 @@ local function RunDiagnostics()
     end
     State.DiagStatus = summary
     return summary
+end
+
+--// Поиск ближайшего активного ростка (Sprout)
+function WorldQuery.FindNearestSprout()
+    local folder = GetFolder(Workspace, GamePaths.SproutsFolder)
+    if not folder or not IsAlive() then return nil end
+
+    local best, bestPos, bestDist = nil, nil, math.huge
+    for _, obj in ipairs(folder:GetChildren()) do
+        local part = nil
+        if obj:IsA("BasePart") then
+            part = obj
+        elseif obj:IsA("Model") then
+            part = obj.PrimaryPart or obj:FindFirstChildWhichIsA("BasePart")
+        end
+        if part and part.Parent then
+            local d = (part.Position - State.RootPart.Position).Magnitude
+            if d < bestDist then
+                best, bestPos, bestDist = part, part.Position, d
+            end
+        end
+    end
+    if not best then return nil end
+    return { part = best, pos = bestPos, dist = bestDist }
+end
+
+--// Авто-расходники на поле
+function Actions.UseFieldConsumables(pollenRatio)
+    local remote = GetRemote(GamePaths.UseItemRemote)
+    if not remote then return end
+    for itemName, enabled in pairs(Config.ConsumablesList) do
+        if enabled then
+            local allow = true
+            if itemName == "Micro-Converter" then
+                allow = (pollenRatio >= 0.90)
+            end
+            if allow then
+                pcall(function()
+                    if remote:IsA("RemoteEvent") then
+                        remote:FireServer({ Name = itemName })
+                    elseif remote:IsA("RemoteFunction") then
+                        remote:InvokeServer({ Name = itemName })
+                    end
+                end)
+                task.wait(0.18)
+            end
+        end
+    end
+end
+
+--// Auto-Reconnect при кике / обрыве
+if GuiService and TeleportService then
+    TrackConnection(GuiService.ErrorMessageChanged:Connect(function(msg)
+        if Config.AutoReconnect and msg and msg ~= "" then
+            task.wait(2.0)
+            pcall(function()
+                TeleportService:Teleport(game.PlaceId, LocalPlayer)
+            end)
+        end
+    end))
 end
 
 TrackConnection(LocalPlayer.Idled:Connect(function()
@@ -988,26 +1082,24 @@ task.spawn(function()
                     task.wait(1.0)
                 end
             else
-                -- Фарм выбранного поля
-                local fieldPart = WorldQuery.GetFieldPart(Config.SelectedField)
-                if fieldPart then
-                    local fieldPos = fieldPart.Position + Vector3.new(0, 2.5, 0)
-                    local maxHalf = math.max(fieldPart.Size.X, fieldPart.Size.Z) * 0.62
-
-                    if (State.RootPart.Position - fieldPos).Magnitude > maxHalf then
-                        State.Status = "Путь к полю: " .. Config.SelectedField
-                        local arrived = Movement.PathfindTo(fieldPos, function() return not Config.AutoFarm end, 10, 4)
-                        if arrived then
-                            Actions.TryPlaceSprinkler(fieldPart.Position)
-                        end
+                -- Охота на ростки (Auto Sprouts)
+                local sprout = Config.AutoSprouts and WorldQuery.FindNearestSprout() or nil
+                if sprout then
+                    local sPos = Movement.GetGroundPointNear(sprout.pos, 4)
+                    if (State.RootPart.Position - sPos).Magnitude > 22 then
+                        State.Status = "Иду к ростку (Sprout)"
+                        Movement.PathfindTo(sPos, function() return (not Config.AutoFarm) or (not Config.AutoSprouts) end, 10, 4)
                     else
-                        Actions.TryPlaceSprinkler(fieldPart.Position)
-
+                        Actions.TryPlaceSprinkler(sPos)
+                        if Config.AutoConsumables and (os.clock() - State.LastConsumableTick) >= Config.ConsumableInterval then
+                            State.LastConsumableTick = os.clock()
+                            Actions.UseFieldConsumables(pollen / cap)
+                        end
                         local movedToToken = false
                         if Config.CollectTokens then
-                            local token = WorldQuery.GetBestToken(fieldPart, Config.TokenRadius)
+                            local token = WorldQuery.GetBestToken(sprout.part, 45)
                             if token then
-                                State.Status = "Сбор токена"
+                                State.Status = "Росток: сбор лута"
                                 local got = Movement.MoveToPointDirect(token.Position, 1.8, 3.0)
                                 if got or not token.Parent then
                                     State.TokensCollected = State.TokensCollected + 1
@@ -1017,15 +1109,57 @@ task.spawn(function()
                                 movedToToken = true
                             end
                         end
-
                         if not movedToToken then
-                            State.Status = "Фарм: " .. Config.SelectedField .. " (" .. Config.FarmPattern .. ")"
-                            Movement.MoveToPointDirect(GetNextFarmPoint(fieldPart), 2.0, 3.2)
+                            State.Status = "Росток: фарм"
+                            local ang = os.clock() * 2.1
+                            local orbit = sPos + Vector3.new(math.cos(ang) * 8, 0, math.sin(ang) * 8)
+                            Movement.MoveToPointDirect(orbit, 1.4, 3.0)
                         end
                     end
                 else
-                    State.Status = "Поле не найдено: " .. tostring(Config.SelectedField)
-                    task.wait(1.0)
+                    -- Фарм выбранного поля
+                    local fieldPart = WorldQuery.GetFieldPart(Config.SelectedField)
+                    if fieldPart then
+                        local fieldPos = fieldPart.Position + Vector3.new(0, 2.5, 0)
+                        local maxHalf = math.max(fieldPart.Size.X, fieldPart.Size.Z) * 0.62
+
+                        if (State.RootPart.Position - fieldPos).Magnitude > maxHalf then
+                            State.Status = "Путь к полю: " .. Config.SelectedField
+                            local arrived = Movement.PathfindTo(fieldPos, function() return not Config.AutoFarm end, 10, 4)
+                            if arrived then
+                                Actions.TryPlaceSprinkler(fieldPart.Position)
+                            end
+                        else
+                            Actions.TryPlaceSprinkler(fieldPart.Position)
+                            if Config.AutoConsumables and (os.clock() - State.LastConsumableTick) >= Config.ConsumableInterval then
+                                State.LastConsumableTick = os.clock()
+                                Actions.UseFieldConsumables(pollen / cap)
+                            end
+
+                            local movedToToken = false
+                            if Config.CollectTokens then
+                                local token = WorldQuery.GetBestToken(fieldPart, Config.TokenRadius)
+                                if token then
+                                    State.Status = "Сбор токена"
+                                    local got = Movement.MoveToPointDirect(token.Position, 1.8, 3.0)
+                                    if got or not token.Parent then
+                                        State.TokensCollected = State.TokensCollected + 1
+                                    else
+                                        State.IgnoredTokens[token] = os.clock() + 3.0
+                                    end
+                                    movedToToken = true
+                                end
+                            end
+
+                            if not movedToToken then
+                                State.Status = "Фарм: " .. Config.SelectedField .. " (" .. Config.FarmPattern .. ")"
+                                Movement.MoveToPointDirect(GetNextFarmPoint(fieldPart), 2.0, 3.2)
+                            end
+                        end
+                    else
+                        State.Status = "Поле не найдено: " .. tostring(Config.SelectedField)
+                        task.wait(1.0)
+                    end
                 end
             end
         else
@@ -1303,10 +1437,98 @@ local function CreateUI()
         end)
     end
 
+    local function AddSlider(page, label, minVal, maxVal, tbl, key, suffix)
+        suffix = suffix or ""
+        local holder = Instance.new("Frame")
+        holder.Size = UDim2.new(1, -4, 0, 44)
+        holder.BackgroundColor3 = Color3.fromRGB(36, 40, 52)
+        holder.BorderSizePixel = 0
+        holder.Parent = page
+        Instance.new("UICorner", holder).CornerRadius = UDim.new(0, 6)
+
+        local lbl = Instance.new("TextLabel")
+        lbl.Size = UDim2.new(1, -16, 0, 18)
+        lbl.Position = UDim2.new(0, 8, 0, 4)
+        lbl.BackgroundTransparency = 1
+        lbl.Text = string.format("%s: %d%s", label, math.floor(tbl[key] or minVal), suffix)
+        lbl.TextColor3 = Theme.Text
+        lbl.Font = Enum.Font.GothamSemibold
+        lbl.TextSize = 12
+        lbl.TextXAlignment = Enum.TextXAlignment.Left
+        lbl.Parent = holder
+
+        local track = Instance.new("Frame")
+        track.Size = UDim2.new(1, -16, 0, 8)
+        track.Position = UDim2.new(0, 8, 0, 28)
+        track.BackgroundColor3 = Theme.Inactive
+        track.BorderSizePixel = 0
+        track.Active = true
+        track.Parent = holder
+        Instance.new("UICorner", track).CornerRadius = UDim.new(0, 4)
+
+        local initRatio = math.clamp(((tbl[key] or minVal) - minVal) / math.max(1, maxVal - minVal), 0, 1)
+        local fill = Instance.new("Frame")
+        fill.Size = UDim2.new(initRatio, 0, 1, 0)
+        fill.BackgroundColor3 = Theme.Accent
+        fill.BorderSizePixel = 0
+        fill.Parent = track
+        Instance.new("UICorner", fill).CornerRadius = UDim.new(0, 4)
+
+        local sliding = false
+        local function UpdateFromX(absX)
+            local rel = math.clamp((absX - track.AbsolutePosition.X) / math.max(1, track.AbsoluteSize.X), 0, 1)
+            local val = math.floor(minVal + (maxVal - minVal) * rel + 0.5)
+            tbl[key] = val
+            fill.Size = UDim2.new(rel, 0, 1, 0)
+            lbl.Text = string.format("%s: %d%s", label, val, suffix)
+        end
+
+        TrackConnection(track.InputBegan:Connect(function(input)
+            if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+                sliding = true
+                UpdateFromX(input.Position.X)
+            end
+        end))
+        TrackConnection(UserInputService.InputChanged:Connect(function(input)
+            if sliding and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+                UpdateFromX(input.Position.X)
+            end
+        end))
+        TrackConnection(UserInputService.InputEnded:Connect(function(input)
+            if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+                sliding = false
+            end
+        end))
+    end
+
+    local function AddTextBox(page, placeholder, tbl, key)
+        local box = Instance.new("TextBox")
+        box.Size = UDim2.new(1, -4, 0, 30)
+        box.BackgroundColor3 = Color3.fromRGB(36, 40, 52)
+        box.PlaceholderText = placeholder
+        box.PlaceholderColor3 = Theme.Muted
+        box.Text = tostring(tbl[key] or "")
+        box.TextColor3 = Theme.Text
+        box.Font = Enum.Font.Gotham
+        box.TextSize = 12
+        box.ClearTextOnFocus = false
+        box.TextXAlignment = Enum.TextXAlignment.Left
+        box.Parent = page
+        Instance.new("UICorner", box).CornerRadius = UDim.new(0, 6)
+        local p = Instance.new("UIPadding", box)
+        p.PaddingLeft = UDim.new(0, 8)
+        p.PaddingRight = UDim.new(0, 8)
+        box.FocusLost:Connect(function()
+            tbl[key] = box.Text
+        end)
+        return box
+    end
+
     --// Вкладка 1: Фарм (Улучшенный)
     local farmPage = CreateTab("Фарм", 160)
     AddSectionLabel(farmPage, "Основные настройки авто-фарма (Без NoClip)")
     AddToggle(farmPage, "Авто-фарм", Config, "AutoFarm")
+    AddToggle(farmPage, "Охота на ростки (Auto Sprouts)", Config, "AutoSprouts")
     AddCycle(farmPage, "Поле", WorldQuery.GetAllFieldNames, Config, "SelectedField")
     AddCycle(farmPage, "Маршрут", function() return {"Спираль", "Сетка", "Змейка", "Случайно"} end, Config, "FarmPattern")
     AddToggle(farmPage, "Авто-конвертация у улья", Config, "AutoConvert")
@@ -1316,6 +1538,13 @@ local function CreateUI()
     AddToggle(farmPage, "Умный сбор токенов", Config, "CollectTokens")
     AddCycle(farmPage, "Радиус токенов", function() return {35, 50, 55, 65, 80} end, Config, "TokenRadius", function(v) return v .. " ст." end)
     AddToggle(farmPage, "Приоритет редких токенов", Config, "PrioritizeRare")
+
+    AddSectionLabel(farmPage, "Авто-расходники на поле")
+    AddToggle(farmPage, "Включить авто-расходники", Config, "AutoConsumables")
+    AddCycle(farmPage, "Интервал (сек)", function() return {60, 120, 180, 300, 600} end, Config, "ConsumableInterval", function(v) return v .. "с" end)
+    for _, cname in ipairs({"Gumdrops", "Field Dice", "Red Extract", "Blue Extract", "Glue", "Oil", "Enzymes", "Micro-Converter"}) do
+        AddToggle(farmPage, cname, Config.ConsumablesList, cname)
+    end
 
     local statsHeader = AddSectionLabel(farmPage, "Статистика сессии")
     local statsLbl = AddSectionLabel(farmPage, "Мёд: +0 (0/мин) | Токены: 0 | Конверт.: 0", Theme.Muted)
@@ -1361,19 +1590,24 @@ local function CreateUI()
     local miscPage = CreateTab("Движение и др.", 180)
     AddSectionLabel(miscPage, "Защита от мобов и движение (Без NoClip)")
     AddToggle(miscPage, "Убегать от мобов", Config, "AvoidMonsters")
+    AddSlider(miscPage, "Дистанция от мобов", 12, 45, Config, "MobSafeDistance", " ст.")
     AddToggle(miscPage, "Прыжок при побеге от мобов", Config, "JumpOnEvade")
     AddToggle(miscPage, "Отходить к улью при низком HP", Config, "LowHPRetreat")
     AddToggle(miscPage, "Авто-занятие свободного улья", Config, "AutoClaimHive")
-    AddToggle(miscPage, "Ускорение ходьбы (" .. Config.WalkSpeed .. ")", Config, "WalkSpeedEnabled", function(on)
+    AddToggle(miscPage, "Ускорение ходьбы", Config, "WalkSpeedEnabled", function(on)
         if not on and IsAlive() then State.Humanoid.WalkSpeed = State.OrigWalkSpeed end
     end)
-    AddToggle(miscPage, "Высокий прыжок (" .. Config.JumpPower .. ")", Config, "JumpPowerEnabled", function(on)
+    AddSlider(miscPage, "Скорость ходьбы (WalkSpeed)", 16, 60, Config, "WalkSpeed", "")
+    AddToggle(miscPage, "Высокий прыжок", Config, "JumpPowerEnabled", function(on)
         if not on and IsAlive() then State.Humanoid.JumpPower = State.OrigJumpPower end
     end)
+    AddSlider(miscPage, "Сила прыжка (JumpPower)", 50, 120, Config, "JumpPower", "")
     AddToggle(miscPage, "Wealth Clock (раз в час)", Config, "AutoWealthClock")
     AddToggle(miscPage, "Авто-диспенсеры и бустеры", Config, "AutoDispensers")
     AddToggle(miscPage, "Анти-АФК", Config, "AntiAFK")
+    AddToggle(miscPage, "Auto-Reconnect при кике", Config, "AutoReconnect")
     AddToggle(miscPage, "Discord Webhook", Config, "WebhookEnabled")
+    AddTextBox(miscPage, "Вставь Discord Webhook URL...", Config, "WebhookUrl")
 
     AddSectionLabel(miscPage, "Конфиг и диагностика GamePaths")
     local cfgLbl = AddSectionLabel(miscPage, "Конфиг: " .. State.ConfigStatus, Theme.Muted)
