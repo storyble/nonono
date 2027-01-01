@@ -229,6 +229,7 @@ local State = {
     LastGumdropsTick    = 0,
     LastSproutPos       = nil,
     LastSproutLootUntil = 0,
+    RetreatingLowHP     = false,
     LastSprinklerPos  = nil,
     LastFieldName     = nil,
     IgnoredTokens     = {},
@@ -2100,7 +2101,9 @@ end
 -- Бой с мобом/боссом по орбите без NoClip + сбор лута после смерти
 function BossSystem.EngageMonster(target, labelPrefix)
     if not target or not target.model or not target.root or not IsAlive() then return false end
-    local orbitR = Config.BossOrbitRadius or 16
+    local nLow = string.lower(target.name or "")
+    local isChick = string.find(nLow, "mondo chick", 1, true) ~= nil or string.find(nLow, "commando chick", 1, true) ~= nil
+    local orbitR = isChick and math.max(Config.BossOrbitRadius or 16, 26) or (Config.BossOrbitRadius or 16)
     local prefix = labelPrefix or "Босс"
     State.FightingMob = true
     local fightStart = os.clock()
@@ -2126,11 +2129,12 @@ function BossSystem.EngageMonster(target, labelPrefix)
             orbitPos = lastPos + Vector3.new(-math.cos(ang) * orbitR, 0, -math.sin(ang) * orbitR)
         end
         State.Status = string.format("%s: бой с %s", prefix, target.name)
-        if (State.RootPart.Position - lastPos).Magnitude < (orbitR * 0.65) then
+        local dBoss = (State.RootPart.Position - lastPos).Magnitude
+        if dBoss < (isChick and 22 or (orbitR * 0.65)) then
             State.Humanoid.Jump = true
         end
-        Movement.MoveToPointDirect(orbitPos, 0.7, 3.0)
-        task.wait(0.05)
+        Movement.MoveToPointDirect(orbitPos, 0.55, 3.0, nil, 0.025)
+        task.wait(0.02)
     end
 
     State.FightingMob = false
@@ -2306,17 +2310,22 @@ task.spawn(function()
                 Actions.TryClaimFreeHive()
             end
 
-            -- Защита от смерти при низком HP
+            -- Защита от смерти при низком HP (с гистерезисом: уходим при < MinHealthPercent, ждём до 78%)
             if Config.LowHPRetreat and State.Humanoid.MaxHealth > 0 then
                 local hpRatio = State.Humanoid.Health / State.Humanoid.MaxHealth
                 if hpRatio < Config.MinHealthPercent then
-                    State.Status = string.format("Низкое HP (%d%%) — отход к улью", math.floor(hpRatio * 100))
+                    State.RetreatingLowHP = true
+                elseif State.RetreatingLowHP and hpRatio >= 0.78 then
+                    State.RetreatingLowHP = false
+                end
+                if State.RetreatingLowHP then
+                    State.Status = string.format("Низкое HP (%d%%) — отхил у улья", math.floor(hpRatio * 100))
                     local hive = WorldQuery.FindOwnedHive()
                     local hivePos = WorldQuery.GetHiveStandPosition(hive)
-                    if hivePos then
+                    if hivePos and (State.RootPart.Position - hivePos).Magnitude > 14 then
                         Movement.PathfindTo(hivePos, function() return not IsAnyModeActive() end, 9.0, 3)
                     end
-                    task.wait(1.0)
+                    task.wait(0.8)
                     continue
                 end
             end
@@ -2568,7 +2577,17 @@ task.spawn(function()
                             State.Status = "Росток: фарм"
                             local ang = os.clock() * 2.1
                             local orbit = lootCenterPos + Vector3.new(math.cos(ang) * 8, 0, math.sin(ang) * 8)
-                            Movement.MoveToPointDirect(orbit, 1.4, 3.0)
+                            Movement.MoveToPointDirect(
+                                orbit, 1.4, 3.0,
+                                function()
+                                    if Config.AvoidMonsters and (not State.FightingMob) and (os.clock() - (State.LastMobCheckTick or 0)) >= 0.08 then
+                                        State.LastMobCheckTick = os.clock()
+                                        return WorldQuery.GetMobEscapeVector(Config.MobSafeDistance) ~= nil
+                                    end
+                                    return false
+                                end,
+                                0.03
+                            )
                         end
                     end
                 else
@@ -2669,7 +2688,17 @@ task.spawn(function()
                                 end
                                 if not handledFeature then
                                     State.Status = statusTag .. "Фарм: " .. activeFieldName .. " (" .. Config.FarmPattern .. ")"
-                                    Movement.MoveToPointDirect(GetNextFarmPoint(fieldPart), 2.0, 3.2)
+                                    Movement.MoveToPointDirect(
+                                        GetNextFarmPoint(fieldPart), 2.0, 3.2,
+                                        function()
+                                            if Config.AvoidMonsters and (not State.FightingMob) and (os.clock() - (State.LastMobCheckTick or 0)) >= 0.08 then
+                                                State.LastMobCheckTick = os.clock()
+                                                return WorldQuery.GetMobEscapeVector(Config.MobSafeDistance) ~= nil
+                                            end
+                                            return false
+                                        end,
+                                        0.03
+                                    )
                                 end
                             end
                         end
