@@ -487,24 +487,55 @@ function Movement.TryGlideTo(targetPos, abortCheck, stopDist)
     local wallHit = Workspace:Raycast(root.Position + Vector3.new(0, 1.5, 0), flatVec.Unit * 9, wallParams)
     if wallHit then return false end
 
-    State.Status = "Парашют -> маршрут вниз"
-    hum:MoveTo(targetPos)
+    State.Status = "Парашют -> полёт к цели"
+    local prevAutoRotate = hum.AutoRotate
+    hum.AutoRotate = false
+    local function restoreControl()
+        if hum and hum.Parent then
+            pcall(function()
+                hum:Move(Vector3.zero, false)
+                hum.AutoRotate = prevAutoRotate
+            end)
+        end
+    end
+
+    -- Начальное направление и прыжок прямо к цели
+    local startDir = Vector3.new(targetPos.X - root.Position.X, 0, targetPos.Z - root.Position.Z)
+    if startDir.Magnitude > 0.1 then
+        startDir = startDir.Unit
+        pcall(function()
+            root.CFrame = CFrame.lookAt(root.Position, root.Position + startDir)
+        end)
+        hum:Move(startDir, false)
+    end
     hum.Jump = true
-    task.wait(0.26)
-    if not IsAlive() or (abortCheck and abortCheck()) then return false end
+    task.wait(0.24)
+    if not IsAlive() or (abortCheck and abortCheck()) then
+        restoreControl()
+        return false
+    end
 
     Movement.DeployParachute()
 
     local glideStart = os.clock()
-    local maxGlideTime = 6.5
+    local maxGlideTime = 7.0
     local landedFrames = 0
+    local arrived = false
     while IsAlive() and (os.clock() - glideStart) < maxGlideTime do
         if abortCheck and abortCheck() then break end
-        local curFlat = Vector3.new(targetPos.X - root.Position.X, 0, targetPos.Z - root.Position.Z).Magnitude
+        local delta = Vector3.new(targetPos.X - root.Position.X, 0, targetPos.Z - root.Position.Z)
+        local curFlat = delta.Magnitude
         if curFlat <= (stopDist or 9.0) then
-            return true
+            arrived = true
+            break
         end
-        hum:MoveTo(targetPos)
+        -- Прямой вектор движения в мировых координатах (без вращения от hum:MoveTo в воздухе)
+        local dir = delta.Unit
+        pcall(function()
+            root.CFrame = CFrame.lookAt(root.Position, root.Position + dir)
+        end)
+        hum:Move(dir, false)
+
         if hum.FloorMaterial == Enum.Material.Air then
             landedFrames = 0
             -- Если парашют ещё не раскрылся / сбросился, пробуем снова
@@ -515,8 +546,11 @@ function Movement.TryGlideTo(targetPos, abortCheck, stopDist)
             landedFrames = landedFrames + 1
             if landedFrames >= 3 then break end
         end
-        task.wait(0.06)
+        task.wait(0.03)
     end
+
+    restoreControl()
+    if arrived then return true end
     return IsAlive() and (Vector3.new(targetPos.X - root.Position.X, 0, targetPos.Z - root.Position.Z).Magnitude <= (stopDist or 9.0) + 3.0)
 end
 
