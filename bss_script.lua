@@ -2357,6 +2357,14 @@ task.spawn(function()
                             if TryEvadeMobs() then break end
                             local curP, curCap = GetPollenAndCapacity()
                             if curP <= 5 or (curP / curCap) < 0.02 then
+                                -- Ждём ещё 3.5с, чтобы пчёлы полностью донесли и переработали остатки мёда
+                                local finishWait = os.clock()
+                                while State.Running and IsAnyModeActive() and IsAlive() and (os.clock() - finishWait) < 3.5 do
+                                    if TryEvadeMobs() then break end
+                                    local rem = math.max(0, 3.5 - (os.clock() - finishWait))
+                                    State.Status = string.format("Улей: дожидаюсь пчёл (%.1fс)", rem)
+                                    task.wait(0.15)
+                                end
                                 State.Conversions = State.Conversions + 1
                                 State.LastSprinklerPos = nil
                                 break
