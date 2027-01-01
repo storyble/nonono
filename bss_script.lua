@@ -1204,15 +1204,18 @@ local function StripRichText(s)
 end
 
 local function IsTaskLineText(txt)
-    local low = string.lower(txt or "")
-    return (string.find(txt, "/", 1, true) ~= nil)
-        or string.find(low, "collect ", 1, true) ~= nil
-        or string.find(low, "defeat ", 1, true) ~= nil
-        or string.find(low, "convert ", 1, true) ~= nil
-        or string.find(low, "gather ", 1, true) ~= nil
-        or string.find(low, "use ", 1, true) ~= nil
-        or string.find(low, "complete", 1, true) ~= nil
-        or string.find(low, "pollen", 1, true) ~= nil
+    if not txt or #txt > 120 then return false end
+    local low = string.lower(txt)
+    -- Настоящая строка задачи в BSS почти всегда содержит прогресс "X/Y"
+    if string.match(txt, "%d+[%d,]*%s*/%s*%d+[%d,]*") then
+        return true
+    end
+    return string.find(low, "collect %d") ~= nil
+        or string.find(low, "defeat %d") ~= nil
+        or string.find(low, "convert %d") ~= nil
+        or string.find(low, "gather %d") ~= nil
+        or string.find(low, "share %d") ~= nil
+        or string.find(low, "use %d") ~= nil
 end
 
 -- Чтение активных квестов из PlayerGui (работает даже если вкладка Quests свернута)
@@ -1361,47 +1364,101 @@ function QuestSystem.DumpDebugToConsole()
     print("=====================================")
 end
 
-function QuestSystem.FindNPCPosition(npcName)
-    if not npcName then return nil end
+function QuestSystem.FindNPCObject(npcName)
+    if not npcName then return nil, nil end
     local lowTarget = string.lower(npcName)
     local folders = {
         GetFolder(Workspace, GamePaths.NPCsFolder),
         GetFolder(Workspace, "NPCBees"),
-        Workspace,
     }
+    -- Сначала ищем точное совпадение в NPCs / NPCBees
     for _, folder in ipairs(folders) do
         if folder then
             for _, child in ipairs(folder:GetChildren()) do
-                if (child:IsA("Model") or child:IsA("BasePart")) and string.find(string.lower(child.Name), lowTarget, 1, true) then
-                    local part = child:IsA("BasePart") and child or (child.PrimaryPart or child:FindFirstChild("Circle") or child:FindFirstChild("Platform") or child:FindFirstChildWhichIsA("BasePart"))
-                    if part then return Movement.GetGroundPointNear(part.Position, 4) end
+                local cLow = string.lower(child.Name)
+                if cLow == lowTarget or string.find(cLow, lowTarget, 1, true) then
+                    local part = (child:IsA("BasePart") and child)
+                        or child:FindFirstChild("Circle")
+                        or child:FindFirstChild("Platform")
+                        or child:FindFirstChild("Pad")
+                        or (child:IsA("Model") and child.PrimaryPart)
+                        or child:FindFirstChildWhichIsA("BasePart")
+                    if part then
+                        return child, Movement.GetGroundPointNear(part.Position, 2)
+                    end
                 end
             end
         end
     end
-    return nil
+    -- Резерв: только точное совпадение модели в Workspace (не цепляем случайные стены/части)
+    local exact = Workspace:FindFirstChild(npcName)
+    if exact and (exact:IsA("Model") or exact:IsA("BasePart")) then
+        local part = (exact:IsA("BasePart") and exact)
+            or exact:FindFirstChild("Circle")
+            or exact:FindFirstChild("Platform")
+            or (exact:IsA("Model") and exact.PrimaryPart)
+            or exact:FindFirstChildWhichIsA("BasePart")
+        if part then
+            return exact, Movement.GetGroundPointNear(part.Position, 2)
+        end
+    end
+    return nil, nil
+end
+
+function QuestSystem.FindNPCPosition(npcName)
+    local _, pos = QuestSystem.FindNPCObject(npcName)
+    return pos
 end
 
 local function IsNPCDialogOpen()
     local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
-    if not pg then return false end
-    local sg = pg:FindFirstChild("ScreenGui")
-    if not sg then return false end
-    local npcGui = sg:FindFirstChild("NPC")
+    local sg = pg and pg:FindFirstChild("ScreenGui")
+    local npcGui = sg and sg:FindFirstChild("NPC")
     return npcGui ~= nil and npcGui.Visible == true
+end
+
+local function TryTriggerInteract(npcModel)
+    -- 1. ProximityPrompt (если есть на NPC)
+    if npcModel and type(fireproximityprompt) == "function" then
+        local pp = npcModel:FindFirstChildWhichIsA("ProximityPrompt", true)
+        if pp then
+            pcall(fireproximityprompt, pp)
+        end
+    end
+    -- 2. Кнопка ActivateButton в ScreenGui (основной способ BSS для "Talk to ...")
+    local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+    local sg = pg and pg:FindFirstChild("ScreenGui")
+    if sg then
+        local actBtn = sg:FindFirstChild("ActivateButton")
+        if actBtn and actBtn.Visible then
+            if type(firesignal) == "function" then
+                pcall(firesignal, actBtn.MouseButton1Click)
+                pcall(firesignal, actBtn.Activated)
+            end
+        end
+    end
+    -- 3. Клавиша E через VirtualInputManager
+    if VirtualInputManager then
+        pcall(function()
+            VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.E, false, game)
+            task.wait(0.1)
+            VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.E, false, game)
+        end)
+    end
 end
 
 local function AdvanceNPCDialog(maxClicks)
     local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
     local sg = pg and pg:FindFirstChild("ScreenGui")
     local npcGui = sg and sg:FindFirstChild("NPC")
-    for _ = 1, (maxClicks or 14) do
+    for _ = 1, (maxClicks or 22) do
         if npcGui and not npcGui.Visible then break end
-        -- Пробуем нажать кнопку диалога, если доступен firesignal
+        -- Кликаем оверлей/кнопки диалога через firesignal (если поддерживается экзекутором)
         if npcGui and type(firesignal) == "function" then
-            local btn = npcGui:FindFirstChild("ButtonOverlay", true)
-            if btn and btn:IsA("GuiButton") then
-                pcall(firesignal, btn.MouseButton1Click)
+            for _, d in ipairs(npcGui:GetDescendants()) do
+                if d:IsA("GuiButton") and d.Visible and (d.Name == "ButtonOverlay" or d.Name == "OptionFrame" or d.Name == "Button") then
+                    pcall(firesignal, d.MouseButton1Click)
+                end
             end
         end
         if VirtualInputManager then
@@ -1411,46 +1468,44 @@ local function AdvanceNPCDialog(maxClicks)
                 VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.E, false, game)
             end)
         end
-        task.wait(0.45)
+        task.wait(0.38)
     end
 end
 
 function QuestSystem.InteractNPC(npcName, reasonLabel)
-    local pos = QuestSystem.FindNPCPosition(npcName)
+    local npcModel, pos = QuestSystem.FindNPCObject(npcName)
     if not pos then
         State.QuestStatus = "NPC не найден: " .. tostring(npcName)
+        warn("[BSS Quest] NPC не найден: " .. tostring(npcName))
         return false
     end
-    State.Status = string.format("%s -> %s", reasonLabel or "Квест", tostring(npcName))
-    local arrived = Movement.PathfindTo(pos, function() return (not IsAnyModeActive()) or (not Config.AutoQuests) end, 10.0, 4)
-    if not arrived then return false end
-    -- Открываем диалог
-    if VirtualInputManager then
-        pcall(function()
-            VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.E, false, game)
-            task.wait(0.08)
-            VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.E, false, game)
-        end)
+    local dist = IsAlive() and math.floor((State.RootPart.Position - pos).Magnitude) or -1
+    State.Status = string.format("%s -> %s (%d ст.)", reasonLabel or "Квест", tostring(npcName), dist)
+    -- Подходим ПРЯМО на круг/платформу медведя (stopDist = 4.0 вместо 10.0)
+    local arrived = Movement.PathfindTo(pos, function() return (not IsAnyModeActive()) or (not Config.AutoQuests) end, 4.0, 5)
+    if not arrived then
+        State.QuestStatus = "Не дошёл до " .. tostring(npcName)
+        warn("[BSS Quest] Не дошёл до " .. tostring(npcName))
+        return false
     end
-    task.wait(0.55)
-    -- Пролистываем реплики диалога до закрытия (берём / сдаём квест)
-    if IsNPCDialogOpen() then
-        AdvanceNPCDialog(18)
-    else
-        -- Повторное нажатие E, если с первого раза не открылось
-        if VirtualInputManager then
-            pcall(function()
-                VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.E, false, game)
-                task.wait(0.08)
-                VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.E, false, game)
-            end)
-        end
+    -- Дожимаем последние студы прямо к триггеру Circle/Platform
+    Movement.MoveToPointDirect(pos, 2.5, 2.5)
+
+    for attempt = 1, 3 do
+        TryTriggerInteract(npcModel)
         task.wait(0.55)
         if IsNPCDialogOpen() then
-            AdvanceNPCDialog(18)
+            State.Status = "Читаю диалог: " .. tostring(npcName)
+            AdvanceNPCDialog(22)
+            State.QuestStatus = "Готово: " .. tostring(npcName)
+            return true
         end
+        -- Лёгкий шаг к центру круга перед повтором
+        Movement.MoveToPointDirect(pos, 1.2, 2.0)
     end
-    return true
+    State.QuestStatus = "Диалог не открылся: " .. tostring(npcName)
+    warn("[BSS Quest] Дошёл до " .. tostring(npcName) .. ", но диалог ScreenGui.NPC не открылся")
+    return false
 end
 
 -- Возвращает приоритетное действие из активных квестов: claim | mob | field | convert | token | nil
@@ -1841,7 +1896,7 @@ task.spawn(function()
                     elseif questAction.action == "take" then
                         State.QuestStatus = "Беру квест: " .. tostring(questAction.npc)
                         local took = QuestSystem.InteractNPC(questAction.npc, "Беру квест")
-                        State.LastNPCTakeTick[questAction.npc] = os.clock()
+                        State.LastNPCTakeTick[questAction.npc] = took and os.clock() or (os.clock() - 45)
                         if took then State.LastQuestScanTick = 0 end
                         questHandled = true
                     elseif questAction.action == "convert" then
