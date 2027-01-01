@@ -859,8 +859,10 @@ function WorldQuery.GetMobEscapeVector(safeDist)
     local totalRepulsion = Vector3.zero
     local threatCount = 0
     for _, mob in ipairs(folder:GetChildren()) do
-        local mobRoot = mob:FindFirstChild("HumanoidRootPart") or mob.PrimaryPart or mob:FindFirstChildWhichIsA("BasePart")
-        if mobRoot then
+        local hum = mob:FindFirstChildOfClass("Humanoid")
+        local alive = (not hum) or hum.Health > 0
+        local mobRoot = alive and (mob:FindFirstChild("HumanoidRootPart") or (mob:IsA("Model") and mob.PrimaryPart) or mob:FindFirstChildWhichIsA("BasePart"))
+        if mobRoot and math.abs(playerPos.Y - mobRoot.Position.Y) <= 14 then
             local delta = Vector3.new(playerPos.X - mobRoot.Position.X, 0, playerPos.Z - mobRoot.Position.Z)
             local d = delta.Magnitude
             if d < safeDist and d > 0.05 then
@@ -2148,7 +2150,16 @@ function BossSystem.EngageMonster(target, labelPrefix)
                     token.Position,
                     Config.FastTokenCollect and 1.1 or 1.5,
                     Config.FastTokenCollect and 4.2 or 3.0,
-                    function() return (not token) or (not token.Parent) or token.Transparency >= 0.85 end,
+                                                            function()
+                                            if (not token) or (not token.Parent) or token.Transparency >= 0.85 then return true end
+                                            if Config.AvoidMonsters and (not State.FightingMob) and (os.clock() - (State.LastMobCheckTick or 0)) >= 0.08 then
+                                                State.LastMobCheckTick = os.clock()
+                                                if WorldQuery.GetMobEscapeVector(Config.MobSafeDistance) ~= nil then
+                                                    return true
+                                                end
+                                            end
+                                            return false
+                                        end,
                     Config.FastTokenCollect and 0.02 or 0.06
                 )
                 if got or not token.Parent then
@@ -2218,7 +2229,7 @@ local function TryEvadeMobs()
     if not escapeDir then return false end
 
     State.Status = string.format("Убегаю от мобов (%d)", count)
-    local candidate = State.RootPart.Position + (escapeDir * 16)
+    local candidate = State.RootPart.Position + (escapeDir * 20)
     if not Movement.HasGroundAt(candidate) then
         local side = Vector3.new(-escapeDir.Z, 0, escapeDir.X) * 14
         candidate = Movement.HasGroundAt(State.RootPart.Position + side) and (State.RootPart.Position + side) or (State.RootPart.Position - side)
@@ -2517,6 +2528,7 @@ task.spawn(function()
                             for _ = 1, 24 do
                                 if not (State.Running and IsAnyModeActive() and Config.AutoSprouts and IsAlive()) then break end
                                 if (os.clock() - chainStart) > 4.0 then break end
+                                if TryEvadeMobs() then break end
                                 Actions.TryUseGumdrops()
                                 local token = WorldQuery.GetBestToken(fakeSproutArea, 55)
                                 if not token then break end
@@ -2528,7 +2540,16 @@ task.spawn(function()
                                     token.Position,
                                     Config.FastTokenCollect and 0.95 or 1.6,
                                     Config.FastTokenCollect and 2.6 or 3.0,
-                                    function() return (not token) or (not token.Parent) or token.Transparency >= 0.85 end,
+                                                                            function()
+                                            if (not token) or (not token.Parent) or token.Transparency >= 0.85 then return true end
+                                            if Config.AvoidMonsters and (not State.FightingMob) and (os.clock() - (State.LastMobCheckTick or 0)) >= 0.08 then
+                                                State.LastMobCheckTick = os.clock()
+                                                if WorldQuery.GetMobEscapeVector(Config.MobSafeDistance) ~= nil then
+                                                    return true
+                                                end
+                                            end
+                                            return false
+                                        end,
                                     Config.FastTokenCollect and 0.015 or 0.05
                                 )
                                 State.IgnoredTokens[token] = os.clock() + (got and 1.3 or 2.5)
@@ -2589,6 +2610,7 @@ task.spawn(function()
                                 for _ = 1, chainLimit do
                                     if not (State.Running and IsAnyModeActive() and IsAlive()) then break end
                                     if Config.FastTokenCollect and (os.clock() - chainStart) > 2.2 then break end
+                                    if TryEvadeMobs() then break end
                                     Actions.TryUseGumdrops()
                                     local token = WorldQuery.GetBestToken(fieldPart, Config.TokenRadius)
                                     if not token then break end
@@ -2598,7 +2620,16 @@ task.spawn(function()
                                         token.Position,
                                         Config.FastTokenCollect and 0.95 or 1.8,
                                         Config.FastTokenCollect and 2.6 or 3.0,
-                                        function() return (not token) or (not token.Parent) or token.Transparency >= 0.85 end,
+                                                                                function()
+                                            if (not token) or (not token.Parent) or token.Transparency >= 0.85 then return true end
+                                            if Config.AvoidMonsters and (not State.FightingMob) and (os.clock() - (State.LastMobCheckTick or 0)) >= 0.08 then
+                                                State.LastMobCheckTick = os.clock()
+                                                if WorldQuery.GetMobEscapeVector(Config.MobSafeDistance) ~= nil then
+                                                    return true
+                                                end
+                                            end
+                                            return false
+                                        end,
                                         Config.FastTokenCollect and 0.015 or 0.06
                                     )
                                     -- Сразу помечаем токен в игнор, чтобы не стоять и не целиться в него повторно, пока сервер его удаляет
