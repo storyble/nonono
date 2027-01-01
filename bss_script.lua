@@ -71,6 +71,7 @@ local GamePaths = {
     ToyEventRemote     = "ToyEvent",             -- FILL/VERIFY: Events.ToyEvent
     ClaimHiveRemote    = "ClaimHive",            -- FILL/VERIFY: Events.ClaimHive
     ShopPurchaseRemote = "ItemPackageEvent",     -- FILL/VERIFY: Events.ItemPackageEvent ("Purchase", {Type = ...})
+    FeedBeeRemote      = "ConstructHiveCellFromEgg", -- FILL/VERIFY: RemoteSpy проверка аргументов кормёжки ячейки улья
 }
 
 --// =========================================================================
@@ -113,6 +114,7 @@ local Config = {
     AutoQuests           = false,
     AutoTakeQuests       = true,      -- Идти брать новый квест, если у выбранного медведя нет активного
     AutoClaimQuests      = true,      -- Сдавать выполненные квесты
+    AutoUseQuestItems    = true,      -- Использовать расходники/игрушки, если требует активный квест
     QuestScanInterval    = 2.0,
     QuestNPCList = {
         ["Black Bear"]   = true,
@@ -852,6 +854,7 @@ local function SaveConfig()
             AutoQuests         = Config.AutoQuests,
             AutoTakeQuests     = Config.AutoTakeQuests,
             AutoClaimQuests    = Config.AutoClaimQuests,
+            AutoUseQuestItems  = Config.AutoUseQuestItems,
             QuestNPCList       = Config.QuestNPCList,
             AutoBosses         = Config.AutoBosses,
             BossList           = Config.BossList,
@@ -1220,7 +1223,7 @@ function QuestSystem.ClassifyObjective(text, cur, target, contextText)
         return obj
     end
 
-    -- Задачи "покормить / дать пчёлам" (treats/fruits) помечаем отдельно, чтобы не уходить на случайное поле
+    -- Задачи "покормить / дать пчёлам" (treats/fruits) — помечаем отдельно
     if string.find(low, "feed ", 1, true)
         or string.find(low, "покорм", 1, true)
         or string.find(low, "накорм", 1, true)
@@ -1228,6 +1231,71 @@ function QuestSystem.ClassifyObjective(text, cur, target, contextText)
         or string.find(low, "дайте пч", 1, true) then
         obj.kind = "feed"
         return obj
+    end
+
+    -- Плантаторы (Planters) — требуют ручного выбора/сбора
+    if string.find(low, "planter", 1, true) or string.find(low, "плантат", 1, true) or string.find(low, "нектар", 1, true) or string.find(low, "nectar", 1, true) then
+        obj.kind = "manual"
+        obj.manualTag = "плантатор/нектар"
+        return obj
+    end
+
+    -- Memory Match — мини-игра вручную
+    if string.find(low, "memory match", 1, true) or string.find(low, "памят", 1, true) or string.find(low, "совпад", 1, true) then
+        obj.kind = "manual"
+        obj.manualTag = "Memory Match"
+        return obj
+    end
+
+    -- Share Jelly Beans
+    if (string.find(low, "share", 1, true) or string.find(low, "подел", 1, true))
+        and (string.find(low, "jelly bean", 1, true) or string.find(low, "боб", 1, true) or string.find(low, "мармелад", 1, true)) then
+        obj.kind = "use_item"
+        obj.itemName = "Jelly Beans"
+        return obj
+    end
+
+    -- Use items / toys / boosters
+    local usableItems = {
+        { item = "Gumdrops",        keys = { "gumdrop", "жвач" } },
+        { item = "Field Dice",      keys = { "field dice", "кубик" } },
+        { item = "Magic Bean",      keys = { "magic bean", "волшебн" } },
+        { item = "Glitter",         keys = { "glitter", "блест", "блёст" } },
+        { item = "Stinger",         keys = { "stinger", "жал" } },
+        { item = "Red Extract",     keys = { "red extract", "красный экстракт" } },
+        { item = "Blue Extract",    keys = { "blue extract", "синий экстракт" } },
+        { item = "Glue",            keys = { "glue", "клей" } },
+        { item = "Oil",             keys = { "oil", "масло" } },
+        { item = "Enzymes",         keys = { "enzyme", "фермент" } },
+        { item = "Tropical Drink",  keys = { "tropical drink", "тропич" } },
+        { item = "Micro-Converter", keys = { "micro-converter", "микро-конверт" } },
+    }
+    if string.find(low, "use ", 1, true) or string.find(low, "использ", 1, true) or string.find(low, "примен", 1, true) then
+        for _, u in ipairs(usableItems) do
+            for _, k in ipairs(u.keys) do
+                if string.find(low, k, 1, true) then
+                    obj.kind = "use_item"
+                    obj.itemName = u.item
+                    return obj
+                end
+            end
+        end
+        if string.find(low, "booster", 1, true) or string.find(low, "бустер", 1, true) or string.find(low, "диспенс", 1, true) or string.find(low, "dispenser", 1, true) then
+            obj.kind = "dispenser"
+            return obj
+        end
+    end
+
+    -- Discover / Обнаружить виды пчёл — вручную (требует вылупления яиц/роял-желе)
+    if string.find(low, "discover", 1, true) or string.find(low, "обнаруж", 1, true) then
+        obj.kind = "manual"
+        obj.manualTag = "новые пчёлы"
+        return obj
+    end
+
+    -- Goo-задачи (применяем Gumdrops, если включено AutoUseQuestItems)
+    if string.find(low, "goo", 1, true) or string.find(low, "слиз", 1, true) or string.find(low, "жвач", 1, true) then
+        obj.useGoo = true
     end
 
     if string.find(combined, "goo", 1, true) then
@@ -1242,7 +1310,7 @@ function QuestSystem.ClassifyObjective(text, cur, target, contextText)
         return obj
     end
 
-    if string.find(low, "token", 1, true) then
+    if string.find(low, "token", 1, true) or string.find(low, "жетон", 1, true) or string.find(low, "токен", 1, true) then
         obj.kind = "token"
         return obj
     end
@@ -1396,6 +1464,12 @@ function QuestSystem.ScanActiveQuests()
                         detail = " -> конверт." .. prog
                     elseif t.kind == "feed" then
                         detail = " -> [кормёжка пчёл — вручную]" .. prog
+                    elseif t.kind == "manual" then
+                        detail = string.format(" -> [%s — вручную]%s", tostring(t.manualTag or "ручная задача"), prog)
+                    elseif t.kind == "use_item" then
+                        detail = string.format(" -> использовать %s%s", tostring(t.itemName), prog)
+                    elseif t.kind == "dispenser" then
+                        detail = " -> диспенсер/бустер" .. prog
                     else
                         detail = " -> [любое поле] " .. tostring(t.raw)
                     end
@@ -1632,8 +1706,12 @@ function QuestSystem.GetNextAction()
 
     for _, q in ipairs(ordered) do
         for _, t in ipairs(q.tasks) do
-            if not t.done and t.kind ~= "feed" then
-                if t.kind == "mob" and t.mobInfo then
+            if not t.done and t.kind ~= "feed" and t.kind ~= "manual" then
+                if t.kind == "use_item" and Config.AutoUseQuestItems and t.itemName then
+                    return { action = "use_item", itemName = t.itemName, npc = q.npc, title = q.title, raw = t.raw }
+                elseif t.kind == "dispenser" and Config.AutoUseQuestItems then
+                    return { action = "dispenser", npc = q.npc, title = q.title, raw = t.raw }
+                elseif t.kind == "mob" and t.mobInfo then
                     return { action = "mob", mobInfo = t.mobInfo, npc = q.npc, title = q.title, raw = t.raw }
                 elseif t.kind == "convert" then
                     return { action = "convert", npc = q.npc, title = q.title, raw = t.raw }
@@ -2008,6 +2086,35 @@ task.spawn(function()
                         local took = QuestSystem.InteractNPC(questAction.npc, "Беру квест")
                         State.LastNPCTakeTick[questAction.npc] = took and os.clock() or (os.clock() - 45)
                         if took then State.LastQuestScanTick = 0 end
+                        questHandled = true
+                    elseif questAction.action == "use_item" and questAction.itemName then
+                        if (os.clock() - State.LastConsumableTick) >= 12 then
+                            local r = GetRemote(GamePaths.UseItemRemote)
+                            if r then
+                                State.QuestStatus = "Юзаю: " .. tostring(questAction.itemName)
+                                State.Status = "[Квест] Юзаю " .. tostring(questAction.itemName)
+                                pcall(function()
+                                    if r:IsA("RemoteEvent") then
+                                        r:FireServer({ Name = questAction.itemName })
+                                    elseif r:IsA("RemoteFunction") then
+                                        r:InvokeServer({ Name = questAction.itemName })
+                                    end
+                                end)
+                                State.LastConsumableTick = os.clock()
+                                State.LastQuestScanTick = 0
+                            end
+                        end
+                        task.wait(0.5)
+                        questHandled = true
+                    elseif questAction.action == "dispenser" then
+                        if (os.clock() - State.LastDispenserTick) >= 20 then
+                            State.QuestStatus = "Активирую диспенсеры/бустеры"
+                            State.Status = "[Квест] Диспенсеры/бустеры"
+                            Actions.RunDispensers()
+                            State.LastDispenserTick = os.clock()
+                            State.LastQuestScanTick = 0
+                        end
+                        task.wait(0.5)
                         questHandled = true
                     elseif questAction.action == "convert" then
                         State.QuestStatus = "Конвертация для квеста"
@@ -2617,6 +2724,7 @@ local function CreateUI()
     end)
     AddToggle(qbPage, "Авто-взятие новых квестов", Config, "AutoTakeQuests")
     AddToggle(qbPage, "Сдавать только готовые квесты", Config, "AutoClaimQuests")
+    AddToggle(qbPage, "Авто-предметы/диспенсеры для квестов", Config, "AutoUseQuestItems")
     local questStatusLbl = AddSectionLabel(qbPage, "Квесты: " .. State.QuestSummaryText, Theme.Muted)
     AddSectionLabel(qbPage, "Медведи для авто-квестов")
     for _, npcName in ipairs({
