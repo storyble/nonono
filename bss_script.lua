@@ -32,6 +32,8 @@ local VirtualUser = select(2, pcall(function() return game:GetService("VirtualUs
 if typeof(VirtualUser) ~= "Instance" then VirtualUser = nil end
 local CoreGui = select(2, pcall(function() return game:GetService("CoreGui") end))
 if typeof(CoreGui) ~= "Instance" then CoreGui = nil end
+local HttpService = select(2, pcall(function() return game:GetService("HttpService") end))
+if typeof(HttpService) ~= "Instance" then HttpService = nil end
 
 local LocalPlayer = Players.LocalPlayer
 
@@ -57,6 +59,7 @@ local GamePaths = {
     MakeHoneyRemote    = "PlayerHiveCommand",    -- FILL/VERIFY: Events.PlayerHiveCommand
     SprinklerRemote    = "PlayerActivesCommand", -- FILL/VERIFY: Events.PlayerActivesCommand
     ToyEventRemote     = "ToyEvent",             -- FILL/VERIFY: Events.ToyEvent
+    ClaimHiveRemote    = "ClaimHive",            -- FILL/VERIFY: Events.ClaimHive
     ShopPurchaseRemote = "ItemPackageEvent",     -- FILL/VERIFY: Events.ItemPackageEvent ("Purchase", {Type = ...})
 }
 
@@ -103,6 +106,11 @@ local Config = {
     },
 
     -- Движение и утилиты (Без NoClip)
+    AutoClaimHive        = true,
+    LowHPRetreat         = true,
+    MinHealthPercent     = 0.35,
+    AutoWealthClock      = false,
+    WealthClockInterval  = 3600,
     AutoDispensers       = false,
     DispenserInterval    = 300,
     WalkSpeedEnabled     = false,
@@ -112,6 +120,9 @@ local Config = {
     PathTimeout          = 35,
     StuckThreshold       = 1.0,
     AntiAFK              = true,
+    WebhookEnabled       = false,
+    WebhookUrl           = "",
+    WebhookInterval      = 600,
 }
 
 local KnownFields = {
@@ -138,10 +149,16 @@ local State = {
     OrigJumpPower     = 50,
     OwnedHive         = nil,
     LastDispenserTick = 0,
+    LastWealthTick    = 0,
+    LastWebhookTick   = 0,
+    LastHiveTryTick   = 0,
     LastShopTick      = 0,
     LastSprinklerTick = 0,
     LastSprinklerPos  = nil,
+    LastFieldName     = nil,
     IgnoredTokens     = {},
+    DiagStatus        = "Не проверялось",
+    ConfigStatus      = "Не сохранялось",
     -- Маршрутизация
     SpiralAngle       = 0,
     SpiralRadius      = 4,
@@ -294,9 +311,15 @@ function Movement.MoveToPointDirect(targetPos, timeout, stopDist)
             local dir = targetPos - root.Position
             local flat = Vector3.new(dir.X, 0, dir.Z)
             if flat.Magnitude > 0.1 then
-                local side = (unstuckCount % 2 == 0) and Vector3.new(-flat.Z, 0, flat.X).Unit or Vector3.new(flat.Z, 0, -flat.X).Unit
-                hum:MoveTo(root.Position + side * 4.5)
-                task.wait(0.24)
+                if unstuckCount == 3 then
+                    -- На 3-й попытке делаем короткий шаг назад
+                    hum:MoveTo(root.Position - flat.Unit * 5.0)
+                    task.wait(0.28)
+                else
+                    local side = (unstuckCount % 2 == 0) and Vector3.new(-flat.Z, 0, flat.X).Unit or Vector3.new(flat.Z, 0, -flat.X).Unit
+                    hum:MoveTo(root.Position + side * 4.5)
+                    task.wait(0.24)
+                end
             end
             hum:MoveTo(targetPos)
             lastProgressTime = os.clock()
@@ -607,8 +630,175 @@ function Actions.RunDispensers()
     end
 end
 
+function Actions.RunWealthClock()
+    local remote = GetRemote(GamePaths.ToyEventRemote)
+    if not remote or not remote:IsA("RemoteEvent") then return end
+    pcall(function() remote:FireServer("Wealth Clock") end)
+end
+
+function Actions.TryClaimFreeHive()
+    if not IsAlive() or WorldQuery.FindOwnedHive() then return false end
+    local hives = GetFolder(Workspace, GamePaths.HiveFolder)
+    if not hives then return false end
+
+    local bestHive, bestPos, bestDist = nil, nil, math.huge
+    for _, hive in ipairs(hives:GetChildren()) do
+        local owner = hive:FindFirstChild("Owner")
+        local isFree = (owner == nil) or (owner:IsA("ObjectValue") and owner.Value == nil) or (owner:IsA("StringValue") and owner.Value == "")
+        if isFree then
+            local pos = WorldQuery.GetHiveStandPosition(hive)
+            if pos then
+                local d = (pos - State.RootPart.Position).Magnitude
+                if d < bestDist then
+                    bestHive, bestPos, bestDist = hive, pos, d
+                end
+            end
+        end
+    end
+
+    if not bestHive or not bestPos then return false end
+    State.Status = "Иду занимать свободный улей"
+    local reached = Movement.PathfindTo(bestPos, function() return not Config.AutoClaimHive end, 8.5, 4)
+    if reached and IsAlive() then
+        local remote = GetRemote(GamePaths.ClaimHiveRemote)
+        local hiveId = tonumber(bestHive.Name:match("%d+"))
+        if remote and remote:IsA("RemoteEvent") then
+            pcall(function()
+                if hiveId then
+                    remote:FireServer(hiveId)
+                else
+                    remote:FireServer(bestHive.Name)
+                end
+            end)
+        end
+        if VirtualInputManager then
+            pcall(function()
+                VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.E, false, game)
+                task.wait(0.08)
+                VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.E, false, game)
+            end)
+        end
+        task.wait(0.4)
+        return WorldQuery.FindOwnedHive() ~= nil
+    end
+    return false
+end
+
+function Actions.SendWebhook(msg)
+    if not Config.WebhookEnabled or not Config.WebhookUrl or Config.WebhookUrl == "" then return end
+    local req = (syn and syn.request) or http_request or request
+    if not req or not HttpService then return end
+    pcall(function()
+        req({
+            Url = Config.WebhookUrl,
+            Method = "POST",
+            Headers = { ["Content-Type"] = "application/json" },
+            Body = HttpService:JSONEncode({ content = tostring(msg) }),
+        })
+    end)
+end
+
+--// Сохранение / загрузка конфига (bss_config.json)
+local CONFIG_FILE = "bss_config.json"
+
+local function SaveConfig()
+    if not (writefile and HttpService) then
+        State.ConfigStatus = "writefile недоступен"
+        return false
+    end
+    local ok, err = pcall(function()
+        local data = {
+            SelectedField    = Config.SelectedField,
+            FarmPattern      = Config.FarmPattern,
+            AutoConvert      = Config.AutoConvert,
+            ConvertThreshold = Config.ConvertThreshold,
+            AutoTool         = Config.AutoTool,
+            AutoSprinkler    = Config.AutoSprinkler,
+            CollectTokens    = Config.CollectTokens,
+            TokenRadius      = Config.TokenRadius,
+            PrioritizeRare   = Config.PrioritizeRare,
+            AvoidMonsters    = Config.AvoidMonsters,
+            JumpOnEvade      = Config.JumpOnEvade,
+            AutoClaimHive    = Config.AutoClaimHive,
+            LowHPRetreat     = Config.LowHPRetreat,
+            AutoWealthClock  = Config.AutoWealthClock,
+            AutoDispensers   = Config.AutoDispensers,
+            WalkSpeedEnabled = Config.WalkSpeedEnabled,
+            WalkSpeed        = Config.WalkSpeed,
+            JumpPowerEnabled = Config.JumpPowerEnabled,
+            JumpPower        = Config.JumpPower,
+            AntiAFK          = Config.AntiAFK,
+            WebhookEnabled   = Config.WebhookEnabled,
+            WebhookUrl       = Config.WebhookUrl,
+            BuyList          = Config.BuyList,
+        }
+        writefile(CONFIG_FILE, HttpService:JSONEncode(data))
+    end)
+    State.ConfigStatus = ok and "Сохранено в " .. CONFIG_FILE or ("Ошибка: " .. tostring(err))
+    return ok
+end
+
+local function LoadConfig()
+    if not (readfile and isfile and HttpService) then return false end
+    local existsOk, exists = pcall(isfile, CONFIG_FILE)
+    if not (existsOk and exists) then return false end
+    local ok, decoded = pcall(function()
+        return HttpService:JSONDecode(readfile(CONFIG_FILE))
+    end)
+    if not ok or type(decoded) ~= "table" then return false end
+    for k, v in pairs(decoded) do
+        if k == "BuyList" and type(v) == "table" then
+            for item, flag in pairs(v) do
+                if Config.BuyList[item] ~= nil and type(flag) == "boolean" then
+                    Config.BuyList[item] = flag
+                end
+            end
+        elseif Config[k] ~= nil and type(Config[k]) == type(v) then
+            Config[k] = v
+        end
+    end
+    State.ConfigStatus = "Загружен " .. CONFIG_FILE
+    return true
+end
+
+LoadConfig()
+
+--// Диагностика путей GamePaths
+local function RunDiagnostics()
+    local checks = {
+        { "Workspace." .. GamePaths.FlowerZonesFolder,  GetFolder(Workspace, GamePaths.FlowerZonesFolder) ~= nil },
+        { "Workspace." .. GamePaths.CollectiblesFolder, GetFolder(Workspace, GamePaths.CollectiblesFolder) ~= nil },
+        { "Workspace." .. GamePaths.HiveFolder,         GetFolder(Workspace, GamePaths.HiveFolder) ~= nil },
+        { "Workspace." .. GamePaths.MonstersFolder,     GetFolder(Workspace, GamePaths.MonstersFolder) ~= nil },
+        { "CoreStats",                                  LocalPlayer:FindFirstChild(GamePaths.CoreStatsFolder) ~= nil },
+        { "Remote:" .. GamePaths.ToolCollectRemote,     GetRemote(GamePaths.ToolCollectRemote) ~= nil },
+        { "Remote:" .. GamePaths.MakeHoneyRemote,       GetRemote(GamePaths.MakeHoneyRemote) ~= nil },
+        { "Remote:" .. GamePaths.SprinklerRemote,       GetRemote(GamePaths.SprinklerRemote) ~= nil },
+        { "Remote:" .. GamePaths.ToyEventRemote,        GetRemote(GamePaths.ToyEventRemote) ~= nil },
+        { "Remote:" .. GamePaths.ClaimHiveRemote,       GetRemote(GamePaths.ClaimHiveRemote) ~= nil },
+        { "Remote:" .. GamePaths.ShopPurchaseRemote,    GetRemote(GamePaths.ShopPurchaseRemote) ~= nil },
+    }
+    local found, missing = 0, {}
+    for _, c in ipairs(checks) do
+        if c[2] then
+            found = found + 1
+        else
+            table.insert(missing, c[1])
+        end
+    end
+    local summary = string.format("Найдено: %d/%d", found, #checks)
+    if #missing > 0 then
+        warn("[BSS Диагностика] Не найдено: " .. table.concat(missing, ", "))
+        summary = summary .. " (см. F9)"
+    else
+        print("[BSS Диагностика] Все пути найдены!")
+    end
+    State.DiagStatus = summary
+    return summary
+end
+
 TrackConnection(LocalPlayer.Idled:Connect(function()
-    if Config.AntiAFK then
+    if Config.AntiAFK and VirtualUser then
         pcall(function()
             VirtualUser:CaptureController()
             VirtualUser:ClickButton2(Vector2.new())
@@ -696,6 +886,11 @@ end)
 -- Основной цикл AutoFarm
 task.spawn(function()
     while State.Running do
+        if Config.AutoWealthClock and (os.clock() - State.LastWealthTick) >= Config.WealthClockInterval then
+            State.LastWealthTick = os.clock()
+            Actions.RunWealthClock()
+        end
+
         if Config.AutoDispensers and (os.clock() - State.LastDispenserTick) >= Config.DispenserInterval then
             State.LastDispenserTick = os.clock()
             Actions.RunDispensers()
@@ -706,6 +901,18 @@ task.spawn(function()
             Actions.RunAutoBuy()
         end
 
+        if Config.WebhookEnabled and (os.clock() - State.LastWebhookTick) >= Config.WebhookInterval then
+            State.LastWebhookTick = os.clock()
+            local wp, wc, wh = GetPollenAndCapacity()
+            local wMin = math.max(0.05, (os.clock() - State.SessionStart) / 60)
+            local wGain = math.max(0, wh - (State.StartHoney or wh))
+            Actions.SendWebhook(string.format(
+                "[BSS] Поле: %s | Пыльца: %s/%s | Мёд: +%s (%s/мин) | Конверт.: %d",
+                tostring(Config.SelectedField), FormatNumber(wp), FormatNumber(wc),
+                FormatNumber(wGain), FormatNumber(wGain / wMin), State.Conversions
+            ))
+        end
+
         -- Приоритет №1: Убегание от мобов
         if TryEvadeMobs() then
             task.wait(0.05)
@@ -713,6 +920,34 @@ task.spawn(function()
         end
 
         if Config.AutoFarm and IsAlive() then
+            -- Сброс игнорируемых токенов при смене поля
+            if State.LastFieldName ~= Config.SelectedField then
+                State.LastFieldName = Config.SelectedField
+                table.clear(State.IgnoredTokens)
+                State.LastSprinklerPos = nil
+            end
+
+            -- Авто-занятие свободного улья при старте
+            if Config.AutoClaimHive and (not WorldQuery.FindOwnedHive()) and (os.clock() - State.LastHiveTryTick) >= 15 then
+                State.LastHiveTryTick = os.clock()
+                Actions.TryClaimFreeHive()
+            end
+
+            -- Защита от смерти при низком HP
+            if Config.LowHPRetreat and State.Humanoid.MaxHealth > 0 then
+                local hpRatio = State.Humanoid.Health / State.Humanoid.MaxHealth
+                if hpRatio < Config.MinHealthPercent then
+                    State.Status = string.format("Низкое HP (%d%%) — отход к улью", math.floor(hpRatio * 100))
+                    local hive = WorldQuery.FindOwnedHive()
+                    local hivePos = WorldQuery.GetHiveStandPosition(hive)
+                    if hivePos then
+                        Movement.PathfindTo(hivePos, function() return not Config.AutoFarm end, 9.0, 3)
+                    end
+                    task.wait(1.0)
+                    continue
+                end
+            end
+
             local pollen, cap = GetPollenAndCapacity()
 
             -- Авто-конвертация у улья с защитой от зависания
@@ -864,7 +1099,6 @@ local function CreateUI()
     main.BackgroundColor3 = Theme.Bg
     main.BorderSizePixel = 0
     main.Active = true
-    main.Draggable = true
     main.Parent = screen
     Instance.new("UICorner", main).CornerRadius = UDim.new(0, 10)
     local mainStroke = Instance.new("UIStroke", main)
@@ -875,11 +1109,38 @@ local function CreateUI()
     header.Size = UDim2.new(1, 0, 0, 42)
     header.BackgroundColor3 = Theme.Header
     header.BorderSizePixel = 0
+    header.Active = true
     header.Parent = main
     Instance.new("UICorner", header).CornerRadius = UDim.new(0, 10)
 
+    -- Современное перетаскивание окна через UserInputService (вместо Draggable)
+    local dragging, dragInput, dragStart, startPos = false, nil, nil, nil
+    TrackConnection(header.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            dragStart = input.Position
+            startPos = main.Position
+        end
+    end))
+    TrackConnection(header.InputChanged:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+            dragInput = input
+        end
+    end))
+    TrackConnection(UserInputService.InputChanged:Connect(function(input)
+        if dragging and input == dragInput and dragStart and startPos then
+            local delta = input.Position - dragStart
+            main.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+        end
+    end))
+    TrackConnection(UserInputService.InputEnded:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = false
+        end
+    end))
+
     local title = Instance.new("TextLabel")
-    title.Size = UDim2.new(1, -150, 1, 0)
+    title.Size = UDim2.new(1, -170, 1, 0)
     title.Position = UDim2.new(0, 14, 0, 0)
     title.BackgroundTransparency = 1
     title.Text = "BSS AutoFarm Pro • Без NoClip"
@@ -888,6 +1149,17 @@ local function CreateUI()
     title.TextSize = 15
     title.TextXAlignment = Enum.TextXAlignment.Left
     title.Parent = header
+
+    local minBtn = Instance.new("TextButton")
+    minBtn.Size = UDim2.new(0, 28, 0, 26)
+    minBtn.Position = UDim2.new(1, -130, 0.5, -13)
+    minBtn.BackgroundColor3 = Theme.Inactive
+    minBtn.Text = "_"
+    minBtn.TextColor3 = Theme.Text
+    minBtn.Font = Enum.Font.GothamBold
+    minBtn.TextSize = 14
+    minBtn.Parent = header
+    Instance.new("UICorner", minBtn).CornerRadius = UDim.new(0, 6)
 
     local closeBtn = Instance.new("TextButton")
     closeBtn.Size = UDim2.new(0, 86, 0, 26)
@@ -1071,19 +1343,59 @@ local function CreateUI()
         AddToggle(shopPage, item.ru, Config.BuyList, item.id)
     end
 
+    local function AddActionButton(page, text, bgColor, textColor, onClick)
+        local btn = Instance.new("TextButton")
+        btn.Size = UDim2.new(1, -4, 0, 30)
+        btn.BackgroundColor3 = bgColor
+        btn.Text = text
+        btn.TextColor3 = textColor or Theme.Text
+        btn.Font = Enum.Font.GothamBold
+        btn.TextSize = 12
+        btn.Parent = page
+        Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 6)
+        btn.MouseButton1Click:Connect(onClick)
+        return btn
+    end
+
     --// Вкладка 3: Движение и др.
     local miscPage = CreateTab("Движение и др.", 180)
     AddSectionLabel(miscPage, "Защита от мобов и движение (Без NoClip)")
     AddToggle(miscPage, "Убегать от мобов", Config, "AvoidMonsters")
     AddToggle(miscPage, "Прыжок при побеге от мобов", Config, "JumpOnEvade")
+    AddToggle(miscPage, "Отходить к улью при низком HP", Config, "LowHPRetreat")
+    AddToggle(miscPage, "Авто-занятие свободного улья", Config, "AutoClaimHive")
     AddToggle(miscPage, "Ускорение ходьбы (" .. Config.WalkSpeed .. ")", Config, "WalkSpeedEnabled", function(on)
         if not on and IsAlive() then State.Humanoid.WalkSpeed = State.OrigWalkSpeed end
     end)
     AddToggle(miscPage, "Высокий прыжок (" .. Config.JumpPower .. ")", Config, "JumpPowerEnabled", function(on)
         if not on and IsAlive() then State.Humanoid.JumpPower = State.OrigJumpPower end
     end)
+    AddToggle(miscPage, "Wealth Clock (раз в час)", Config, "AutoWealthClock")
     AddToggle(miscPage, "Авто-диспенсеры и бустеры", Config, "AutoDispensers")
     AddToggle(miscPage, "Анти-АФК", Config, "AntiAFK")
+    AddToggle(miscPage, "Discord Webhook", Config, "WebhookEnabled")
+
+    AddSectionLabel(miscPage, "Конфиг и диагностика GamePaths")
+    local cfgLbl = AddSectionLabel(miscPage, "Конфиг: " .. State.ConfigStatus, Theme.Muted)
+    AddActionButton(miscPage, "Сохранить конфиг (bss_config.json)", Theme.Active, Theme.Text, function()
+        SaveConfig()
+        cfgLbl.Text = "Конфиг: " .. State.ConfigStatus
+    end)
+    local diagLbl = AddSectionLabel(miscPage, "Диагностика: " .. State.DiagStatus, Theme.Muted)
+    AddActionButton(miscPage, "Проверить пути игры (F9)", Theme.Accent, Color3.fromRGB(20, 20, 20), function()
+        diagLbl.Text = "Диагностика: " .. RunDiagnostics()
+    end)
+
+    -- Сворачивание / разворачивание окна
+    local minimized = false
+    minBtn.MouseButton1Click:Connect(function()
+        minimized = not minimized
+        tabBar.Visible = not minimized
+        pagesHolder.Visible = not minimized
+        statusLbl.Visible = not minimized
+        main.Size = minimized and UDim2.new(0, 540, 0, 42) or UDim2.new(0, 540, 0, 420)
+        minBtn.Text = minimized and "+" or "_"
+    end)
 
     SelectTab("Фарм")
 
@@ -1119,6 +1431,7 @@ end
 --// ВЫГРУЗКА / ОЧИСТКА
 --// =========================================================================
 local function Cleanup()
+    pcall(SaveConfig)
     State.Running = false
     Config.AutoFarm = false
     Config.AutoBuyEnabled = false
