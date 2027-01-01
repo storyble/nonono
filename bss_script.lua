@@ -908,21 +908,46 @@ end
 function Actions.TryUseGumdrops()
     if not Config.AutoGumdrops or not IsAlive() then return false end
     local now = os.clock()
-    if (now - State.LastGumdropsTick) < (Config.GumdropsInterval or 8) then return false end
+    local interval = Config.GumdropsInterval or 8
+    if (now - State.LastGumdropsTick) < interval then return false end
+    State.LastGumdropsTick = now
+
+    local fired = false
     local remote = GetRemote(GamePaths.UseItemRemote)
-    if not remote then return false end
-    local ok = pcall(function()
-        if remote:IsA("RemoteEvent") then
-            remote:FireServer({ Name = "Gumdrops" })
-        elseif remote:IsA("RemoteFunction") then
-            remote:InvokeServer({ Name = "Gumdrops" })
+    if remote then
+        local ok = pcall(function()
+            if remote:IsA("RemoteEvent") then
+                remote:FireServer({ Name = "Gumdrops" })
+            elseif remote:IsA("RemoteFunction") then
+                remote:InvokeServer({ Name = "Gumdrops" })
+            end
+        end)
+        if ok then
+            fired = true
+            print(string.format("[BSS Gumdrops] Отправлен %s (интервал %dс)", remote.Name, interval))
+        else
+            warn("[BSS Gumdrops] Ошибка вызова " .. remote.Name)
         end
-    end)
-    if ok then
-        State.LastGumdropsTick = now
-        return true
+    else
+        warn("[BSS Gumdrops] Remote не найден: " .. tostring(GamePaths.UseItemRemote))
     end
-    return false
+
+    -- Резерв: если Gumdrops есть в хотбаре UI, пробуем активировать кнопку (если доступен firesignal)
+    if type(firesignal) == "function" then
+        local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+        local sg = pg and pg:FindFirstChild("ScreenGui")
+        if sg then
+            for _, btn in ipairs(sg:GetDescendants()) do
+                if btn:IsA("GuiButton") and string.find(string.lower(btn.Name), "gumdrop", 1, true) then
+                    pcall(firesignal, btn.MouseButton1Click)
+                    pcall(firesignal, btn.Activated)
+                    fired = true
+                    break
+                end
+            end
+        end
+    end
+    return fired
 end
 
 function Actions.TriggerConvert()
@@ -3032,7 +3057,11 @@ local function CreateUI()
     AddCycle(farmPage, "Порог конвертации", function() return {0.85, 0.90, 0.95, 0.98, 1.00} end, Config, "ConvertThreshold", function(v) return math.floor(v * 100) .. "%" end)
     AddToggle(farmPage, "Авто-удар инструментом", Config, "AutoTool")
     AddToggle(farmPage, "Умный спринклер", Config, "AutoSprinkler")
-    AddToggle(farmPage, "Авто-мармеладки (Gumdrops) на поле", Config, "AutoGumdrops")
+    AddToggle(farmPage, "Авто-мармеладки (Gumdrops) на поле", Config, "AutoGumdrops", function(on)
+        if on then
+            State.LastGumdropsTick = 0
+        end
+    end)
     AddSlider(farmPage, "Интервал мармеладок", 4, 30, Config, "GumdropsInterval", "с")
     AddToggle(farmPage, "Умный сбор токенов", Config, "CollectTokens")
     AddToggle(farmPage, "Быстрая цепочка токенов", Config, "FastTokenCollect")
