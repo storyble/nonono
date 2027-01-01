@@ -55,6 +55,7 @@ local GamePaths = {
     SproutsFolder      = "Sprouts",              -- FILL/VERIFY: Workspace.Sprouts
     NPCsFolder         = "NPCs",                 -- FILL/VERIFY: Workspace.NPCs (или Workspace.NPCs / Workspace.Hive...)
     ToysFolder         = "Toys",                 -- FILL/VERIFY: Workspace.Toys
+    ParticlesFolder    = "Particles",            -- FILL/VERIFY: Workspace.Particles (Bubbles/Flames/Marks)
 
     -- Статы игрока (LocalPlayer)
     CoreStatsFolder    = "CoreStats",            -- FILL/VERIFY: LocalPlayer.CoreStats
@@ -72,6 +73,7 @@ local GamePaths = {
     ClaimHiveRemote    = "ClaimHive",            -- FILL/VERIFY: Events.ClaimHive
     ShopPurchaseRemote = "ItemPackageEvent",     -- FILL/VERIFY: Events.ItemPackageEvent ("Purchase", {Type = ...})
     FeedBeeRemote      = "ConstructHiveCellFromEgg", -- FILL/VERIFY: RemoteSpy проверка аргументов кормёжки ячейки улья
+    PlanterRemote      = "PlayerActivesCommand",     -- FILL/VERIFY: RemoteSpy проверка аргументов посадки/сбора плантатора
 }
 
 --// =========================================================================
@@ -87,11 +89,16 @@ local Config = {
     AutoTool             = true,
     ToolDelay            = 0.22,
     AutoSprinkler        = false,
+    SprinklerCenterFirst = true,        -- Ставить спринклер в центре поля при заходе / после конверта
     SprinklerCooldown    = 25,
     CollectTokens        = true,
     FastTokenCollect     = true,        -- Быстрая цепочка: мгновенный сброс собранного токена и опрос 0.02с
     TokenRadius          = 55,          -- 35 | 50 | 65 | 80
     PrioritizeRare       = true,
+    AutoBubblesFlames    = true,        -- Лопать пузыри / собирать огоньки / пушинки на поле
+    StayInMarks          = false,       -- Стоять внутри активных марок (Marks), когда нет токенов
+    -- Заполнить точными rbxassetid текстур из Dark Dex при желании (пусто = приоритет по цвету + наличию декали)
+    RareTokenTextures    = {},
     AutoSprouts          = false,
     AutoGumdrops         = false,       -- Авто-мармеладки (Gumdrops) прямо на поле
     GumdropsInterval     = 8,           -- Интервал (сек) для Gumdrops
@@ -134,6 +141,7 @@ local Config = {
 
     -- Фарм боссов
     AutoBosses           = false,
+    AutoEnterBossCaves   = false,       -- Пробовать заходить в триггер пещеры King Beetle / Tunnel Bear
     BossOrbitRadius      = 16,
     BossLootSeconds      = 5.0,
     BossList = {
@@ -713,10 +721,23 @@ function WorldQuery.GetBestToken(fieldPart, maxRadius)
                     if Config.FastTokenCollect and dist <= 16 then
                         score = score * 0.82
                     end
-                    -- Приоритет цветных / способность-токенов (и токенов с текстурой BackDecal/FrontDecal)
+                    -- Приоритет редких токенов: таблица RareTokenTextures (BackDecal/FrontDecal) + цвет способности
                     if Config.PrioritizeRare then
-                        local hasSpecialColor = token.Color ~= Color3.fromRGB(255, 255, 255)
-                        if hasSpecialColor then
+                        local back = token:FindFirstChild("BackDecal")
+                        local front = token:FindFirstChild("FrontDecal")
+                        local tex = (back and back:IsA("Decal") and back.Texture) or (front and front:IsA("Decal") and front.Texture) or ""
+                        local matchedRare = false
+                        if tex ~= "" and Config.RareTokenTextures then
+                            for _, pat in ipairs(Config.RareTokenTextures) do
+                                if pat ~= "" and string.find(tex, pat, 1, true) then
+                                    matchedRare = true
+                                    break
+                                end
+                            end
+                        end
+                        if matchedRare then
+                            score = score * 0.42
+                        elseif token.Color ~= Color3.fromRGB(255, 255, 255) then
                             score = score * 0.65
                         end
                     end
@@ -741,6 +762,58 @@ function WorldQuery.GetBestToken(fieldPart, maxRadius)
         end
     end
     return nil
+end
+
+
+-- Поиск пузырей / огоньков / пушинок / марок внутри границ активного поля
+function WorldQuery.FindFieldFeature(fieldPart, kind)
+    if not IsAlive() or not fieldPart then return nil end
+    local searchFolders = {
+        GetFolder(Workspace, GamePaths.ParticlesFolder),
+    }
+    if kind == "bubble_flame" then
+        table.insert(searchFolders, GetFolder(Workspace, "Bubbles"))
+        table.insert(searchFolders, GetFolder(Workspace, "Flames"))
+    elseif kind == "mark" then
+        table.insert(searchFolders, GetFolder(Workspace, "Marks"))
+    end
+
+    local playerPos = State.RootPart.Position
+    local fc = fieldPart.Position
+    local halfX = (fieldPart.Size.X * 0.5) + 2.0
+    local halfZ = (fieldPart.Size.Z * 0.5) + 2.0
+    local best, bestDist = nil, math.huge
+
+    for _, folder in ipairs(searchFolders) do
+        if folder then
+            for _, obj in ipairs(folder:GetChildren()) do
+                local nLow = string.lower(obj.Name)
+                local match = false
+                if kind == "bubble_flame" then
+                    match = string.find(nLow, "bubble", 1, true) ~= nil
+                        or string.find(nLow, "flame", 1, true) ~= nil
+                        or string.find(nLow, "fuzz", 1, true) ~= nil
+                elseif kind == "mark" then
+                    match = string.find(nLow, "mark", 1, true) ~= nil
+                end
+                if match then
+                    local part = obj:IsA("BasePart") and obj or (obj:IsA("Model") and (obj.PrimaryPart or obj:FindFirstChildWhichIsA("BasePart")))
+                    if part and part.Parent and part.Transparency < 0.9 then
+                        local p = part.Position
+                        if math.abs(p.Y - playerPos.Y) <= 10
+                            and math.abs(p.X - fc.X) <= halfX
+                            and math.abs(p.Z - fc.Z) <= halfZ then
+                            local d = (p - playerPos).Magnitude
+                            if d < bestDist then
+                                best, bestDist = part, d
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return best
 end
 
 function WorldQuery.GetMobEscapeVector(safeDist)
@@ -956,7 +1029,11 @@ local function SaveConfig()
             CollectTokens      = Config.CollectTokens,
             FastTokenCollect   = Config.FastTokenCollect,
             TokenRadius        = Config.TokenRadius,
-            PrioritizeRare     = Config.PrioritizeRare,
+            PrioritizeRare       = Config.PrioritizeRare,
+            SprinklerCenterFirst = Config.SprinklerCenterFirst,
+            AutoBubblesFlames    = Config.AutoBubblesFlames,
+            StayInMarks          = Config.StayInMarks,
+            AutoEnterBossCaves   = Config.AutoEnterBossCaves,
             AutoSprouts        = Config.AutoSprouts,
             AutoGumdrops       = Config.AutoGumdrops,
             GumdropsInterval   = Config.GumdropsInterval,
@@ -1902,6 +1979,36 @@ function BossSystem.FindAliveMonster(matchName)
     return { model = best, root = bestRoot, name = best.Name, dist = bestDist }
 end
 
+
+-- Поиск входа/триггера пещеры босса (King Beetle / Tunnel Bear), без выдуманных координат
+function BossSystem.TryEnterBossCave()
+    if not Config.AutoBosses or not Config.AutoEnterBossCaves or not IsAlive() then return false end
+    local now = os.clock()
+    local targets = {
+        { key = "King Beetle", keys = { "king beetle", "beetle lair" } },
+        { key = "Tunnel Bear", keys = { "tunnel bear", "tunnel" } },
+    }
+    for _, t in ipairs(targets) do
+        if Config.BossList[t.key] and now >= (State.BossCooldowns[t.key] or 0) then
+            for _, child in ipairs(Workspace:GetChildren()) do
+                local low = string.lower(child.Name)
+                for _, k in ipairs(t.keys) do
+                    if string.find(low, k, 1, true) then
+                        local part = child:IsA("BasePart") and child or (child:IsA("Model") and (child.PrimaryPart or child:FindFirstChildWhichIsA("BasePart")))
+                        if part then
+                            State.BossStatus = "Вход в пещеру: " .. t.key
+                            Movement.PathfindTo(part.Position, function() return not Config.AutoBosses end, 6.0, 3)
+                            State.BossCooldowns[t.key] = os.clock() + 45
+                            return true
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return false
+end
+
 function BossSystem.FindTargetBoss()
     if not Config.AutoBosses then return nil end
     local folder = GetFolder(Workspace, GamePaths.MonstersFolder)
@@ -2294,6 +2401,10 @@ task.spawn(function()
 
                 -- Если включены только боссы (без AutoFarm и AutoQuests) — не уходим фармить поле
                 if (not Config.AutoFarm) and (not Config.AutoQuests) and Config.AutoBosses then
+                    if BossSystem.TryEnterBossCave() then
+                        task.wait(0.2)
+                        continue
+                    end
                     State.Status = State.BossStatus
                     task.wait(0.5)
                     continue
@@ -2365,6 +2476,13 @@ task.spawn(function()
                                 Actions.TryPlaceSprinkler(fieldPart.Position)
                             end
                         else
+                            if Config.AutoSprinkler and Config.SprinklerCenterFirst and (not State.LastSprinklerPos) then
+                                local centerDist = (Vector3.new(fieldPart.Position.X, 0, fieldPart.Position.Z) - Vector3.new(State.RootPart.Position.X, 0, State.RootPart.Position.Z)).Magnitude
+                                if centerDist > 6.5 then
+                                    State.Status = statusTag .. "Центр поля для спринклера"
+                                    Movement.MoveToPointDirect(fieldPart.Position, 3.0, 5.0)
+                                end
+                            end
                             Actions.TryPlaceSprinkler(fieldPart.Position)
                             Actions.TryUseGumdrops()
                             if Config.AutoConsumables and (os.clock() - State.LastConsumableTick) >= Config.ConsumableInterval then
@@ -2406,8 +2524,31 @@ task.spawn(function()
                             end
 
                             if not movedToToken then
-                                State.Status = statusTag .. "Фарм: " .. activeFieldName .. " (" .. Config.FarmPattern .. ")"
-                                Movement.MoveToPointDirect(GetNextFarmPoint(fieldPart), 2.0, 3.2)
+                                local handledFeature = false
+                                if Config.AutoBubblesFlames then
+                                    local feat = WorldQuery.FindFieldFeature(fieldPart, "bubble_flame")
+                                    if feat then
+                                        State.Status = statusTag .. "Пузырь/Огонёк (" .. activeFieldName .. ")"
+                                        Movement.MoveToPointDirect(
+                                            feat.Position, 1.1, 2.8,
+                                            function() return (not feat) or (not feat.Parent) end,
+                                            0.02
+                                        )
+                                        handledFeature = true
+                                    end
+                                end
+                                if (not handledFeature) and Config.StayInMarks then
+                                    local mark = WorldQuery.FindFieldFeature(fieldPart, "mark")
+                                    if mark then
+                                        State.Status = statusTag .. "Стою в марке (" .. activeFieldName .. ")"
+                                        Movement.MoveToPointDirect(mark.Position, 1.2, 3.5)
+                                        handledFeature = true
+                                    end
+                                end
+                                if not handledFeature then
+                                    State.Status = statusTag .. "Фарм: " .. activeFieldName .. " (" .. Config.FarmPattern .. ")"
+                                    Movement.MoveToPointDirect(GetNextFarmPoint(fieldPart), 2.0, 3.2)
+                                end
                             end
                         end
                     else
@@ -2863,6 +3004,9 @@ local function CreateUI()
     AddToggle(farmPage, "Быстрая цепочка токенов", Config, "FastTokenCollect")
     AddCycle(farmPage, "Радиус токенов", function() return {35, 50, 55, 65, 80} end, Config, "TokenRadius", function(v) return v .. " ст." end)
     AddToggle(farmPage, "Приоритет редких токенов", Config, "PrioritizeRare")
+    AddToggle(farmPage, "Спринклер в центре поля", Config, "SprinklerCenterFirst")
+    AddToggle(farmPage, "Собирать пузыри / огоньки", Config, "AutoBubblesFlames")
+    AddToggle(farmPage, "Стоять в марках (Marks)", Config, "StayInMarks")
 
     AddSectionLabel(farmPage, "Авто-расходники на поле")
     AddToggle(farmPage, "Включить авто-расходники", Config, "AutoConsumables")
@@ -2901,6 +3045,7 @@ local function CreateUI()
 
     AddSectionLabel(qbPage, "Фарм боссов (без NoClip)")
     AddToggle(qbPage, "Включить фарм боссов", Config, "AutoBosses")
+    AddToggle(qbPage, "Искать входы в пещеры боссов", Config, "AutoEnterBossCaves")
     AddSlider(qbPage, "Радиус орбиты у босса", 10, 28, Config, "BossOrbitRadius", " ст.")
     local bossListOrder = {
         "Mondo Chick", "King Beetle", "Tunnel Bear",
