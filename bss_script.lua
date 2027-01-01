@@ -93,6 +93,8 @@ local Config = {
     TokenRadius          = 55,          -- 35 | 50 | 65 | 80
     PrioritizeRare       = true,
     AutoSprouts          = false,
+    AutoGumdrops         = false,       -- Авто-мармеладки (Gumdrops) прямо на поле
+    GumdropsInterval     = 8,           -- Интервал (сек) для Gumdrops
     AutoConsumables      = false,
     ConsumableInterval   = 180,         -- сек между применением бафов
     ConsumablesList = {
@@ -216,6 +218,7 @@ local State = {
     LastShopTick      = 0,
     LastSprinklerTick = 0,
     LastGliderTick    = 0,
+    LastGumdropsTick  = 0,
     LastSprinklerPos  = nil,
     LastFieldName     = nil,
     IgnoredTokens     = {},
@@ -795,6 +798,26 @@ function Actions.TryPlaceSprinkler(fieldPos)
     end
 end
 
+function Actions.TryUseGumdrops()
+    if not Config.AutoGumdrops or not IsAlive() then return false end
+    local now = os.clock()
+    if (now - State.LastGumdropsTick) < (Config.GumdropsInterval or 8) then return false end
+    local remote = GetRemote(GamePaths.UseItemRemote)
+    if not remote then return false end
+    local ok = pcall(function()
+        if remote:IsA("RemoteEvent") then
+            remote:FireServer({ Name = "Gumdrops" })
+        elseif remote:IsA("RemoteFunction") then
+            remote:InvokeServer({ Name = "Gumdrops" })
+        end
+    end)
+    if ok then
+        State.LastGumdropsTick = now
+        return true
+    end
+    return false
+end
+
 function Actions.TriggerConvert()
     local remote = GetRemote(GamePaths.MakeHoneyRemote)
     if remote and remote:IsA("RemoteEvent") then
@@ -935,6 +958,8 @@ local function SaveConfig()
             TokenRadius        = Config.TokenRadius,
             PrioritizeRare     = Config.PrioritizeRare,
             AutoSprouts        = Config.AutoSprouts,
+            AutoGumdrops       = Config.AutoGumdrops,
+            GumdropsInterval   = Config.GumdropsInterval,
             AutoConsumables    = Config.AutoConsumables,
             ConsumableInterval = Config.ConsumableInterval,
             ConsumablesList    = Config.ConsumablesList,
@@ -2291,6 +2316,7 @@ task.spawn(function()
                         Movement.PathfindTo(sPos, function() return (not IsAnyModeActive()) or (not Config.AutoSprouts) end, 10, 4)
                     else
                         Actions.TryPlaceSprinkler(sPos)
+                        Actions.TryUseGumdrops()
                         if Config.AutoConsumables and (os.clock() - State.LastConsumableTick) >= Config.ConsumableInterval then
                             State.LastConsumableTick = os.clock()
                             Actions.UseFieldConsumables(pollen / cap)
@@ -2340,6 +2366,7 @@ task.spawn(function()
                             end
                         else
                             Actions.TryPlaceSprinkler(fieldPart.Position)
+                            Actions.TryUseGumdrops()
                             if Config.AutoConsumables and (os.clock() - State.LastConsumableTick) >= Config.ConsumableInterval then
                                 State.LastConsumableTick = os.clock()
                                 Actions.UseFieldConsumables(pollen / cap)
@@ -2353,6 +2380,7 @@ task.spawn(function()
                                 for _ = 1, chainLimit do
                                     if not (State.Running and IsAnyModeActive() and IsAlive()) then break end
                                     if Config.FastTokenCollect and (os.clock() - chainStart) > 2.2 then break end
+                                    Actions.TryUseGumdrops()
                                     local token = WorldQuery.GetBestToken(fieldPart, Config.TokenRadius)
                                     if not token then break end
                                     movedToToken = true
@@ -2829,6 +2857,8 @@ local function CreateUI()
     AddCycle(farmPage, "Порог конвертации", function() return {0.85, 0.90, 0.95, 0.98, 1.00} end, Config, "ConvertThreshold", function(v) return math.floor(v * 100) .. "%" end)
     AddToggle(farmPage, "Авто-удар инструментом", Config, "AutoTool")
     AddToggle(farmPage, "Умный спринклер", Config, "AutoSprinkler")
+    AddToggle(farmPage, "Авто-мармеладки (Gumdrops) на поле", Config, "AutoGumdrops")
+    AddSlider(farmPage, "Интервал мармеладок", 4, 30, Config, "GumdropsInterval", "с")
     AddToggle(farmPage, "Умный сбор токенов", Config, "CollectTokens")
     AddToggle(farmPage, "Быстрая цепочка токенов", Config, "FastTokenCollect")
     AddCycle(farmPage, "Радиус токенов", function() return {35, 50, 55, 65, 80} end, Config, "TokenRadius", function(v) return v .. " ст." end)
