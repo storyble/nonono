@@ -109,10 +109,23 @@ local Config = {
     MobSafeDistance      = 26,
     JumpOnEvade          = true,
 
-    -- Авто-квесты (чтение активных задач из UI + выполнение)
+    -- Авто-квесты (чтение активных задач из UI + авто-взятие + выполнение)
     AutoQuests           = false,
-    AutoClaimQuests      = true,      -- Подходить к медведю ТОЛЬКО когда задача выполнена
+    AutoTakeQuests       = true,      -- Идти брать новый квест, если у выбранного медведя нет активного
+    AutoClaimQuests      = true,      -- Сдавать выполненные квесты
     QuestScanInterval    = 2.0,
+    QuestNPCList = {
+        ["Black Bear"]   = true,
+        ["Mother Bear"]  = true,
+        ["Brown Bear"]   = true,
+        ["Panda Bear"]   = true,
+        ["Science Bear"] = true,
+        ["Polar Bear"]   = true,
+        ["Spirit Bear"]  = false,
+        ["Onett"]        = false,
+        ["Bucko Bee"]    = false,
+        ["Riley Bee"]    = false,
+    },
 
     -- Фарм боссов
     AutoBosses           = false,
@@ -218,6 +231,7 @@ local State = {
     BossStatus        = "Ожидание",
     BossCooldowns     = {},
     LastNPCClaimTick  = {},
+    LastNPCTakeTick   = {},
     -- Статистика
     SessionStart      = os.clock(),
     StartHoney        = nil,
@@ -834,7 +848,9 @@ local function SaveConfig()
             WebhookEnabled     = Config.WebhookEnabled,
             WebhookUrl         = Config.WebhookUrl,
             AutoQuests         = Config.AutoQuests,
+            AutoTakeQuests     = Config.AutoTakeQuests,
             AutoClaimQuests    = Config.AutoClaimQuests,
+            QuestNPCList       = Config.QuestNPCList,
             AutoBosses         = Config.AutoBosses,
             BossList           = Config.BossList,
             BuyList            = Config.BuyList,
@@ -870,6 +886,12 @@ local function LoadConfig()
             for item, flag in pairs(v) do
                 if Config.BossList[item] ~= nil and type(flag) == "boolean" then
                     Config.BossList[item] = flag
+                end
+            end
+        elseif k == "QuestNPCList" and type(v) == "table" then
+            for item, flag in pairs(v) do
+                if Config.QuestNPCList[item] ~= nil and type(flag) == "boolean" then
+                    Config.QuestNPCList[item] = flag
                 end
             end
         elseif Config[k] ~= nil and type(Config[k]) == type(v) then
@@ -1342,42 +1364,93 @@ end
 function QuestSystem.FindNPCPosition(npcName)
     if not npcName then return nil end
     local lowTarget = string.lower(npcName)
-    local npcFolder = GetFolder(Workspace, GamePaths.NPCsFolder)
-    if npcFolder then
-        for _, child in ipairs(npcFolder:GetChildren()) do
-            if string.find(string.lower(child.Name), lowTarget, 1, true) then
-                local part = child:IsA("BasePart") and child or (child.PrimaryPart or child:FindFirstChildWhichIsA("BasePart"))
-                if part then return Movement.GetGroundPointNear(part.Position, 4) end
+    local folders = {
+        GetFolder(Workspace, GamePaths.NPCsFolder),
+        GetFolder(Workspace, "NPCBees"),
+        Workspace,
+    }
+    for _, folder in ipairs(folders) do
+        if folder then
+            for _, child in ipairs(folder:GetChildren()) do
+                if (child:IsA("Model") or child:IsA("BasePart")) and string.find(string.lower(child.Name), lowTarget, 1, true) then
+                    local part = child:IsA("BasePart") and child or (child.PrimaryPart or child:FindFirstChild("Circle") or child:FindFirstChild("Platform") or child:FindFirstChildWhichIsA("BasePart"))
+                    if part then return Movement.GetGroundPointNear(part.Position, 4) end
+                end
             end
-        end
-    end
-    -- Резервный поиск по Workspace.NPCBees / прямой поиск модели
-    for _, child in ipairs(Workspace:GetChildren()) do
-        if child:IsA("Model") and string.find(string.lower(child.Name), lowTarget, 1, true) then
-            local part = child.PrimaryPart or child:FindFirstChildWhichIsA("BasePart")
-            if part then return Movement.GetGroundPointNear(part.Position, 4) end
         end
     end
     return nil
 end
 
-function QuestSystem.InteractNPC(npcName)
+local function IsNPCDialogOpen()
+    local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+    if not pg then return false end
+    local sg = pg:FindFirstChild("ScreenGui")
+    if not sg then return false end
+    local npcGui = sg:FindFirstChild("NPC")
+    return npcGui ~= nil and npcGui.Visible == true
+end
+
+local function AdvanceNPCDialog(maxClicks)
+    local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+    local sg = pg and pg:FindFirstChild("ScreenGui")
+    local npcGui = sg and sg:FindFirstChild("NPC")
+    for _ = 1, (maxClicks or 14) do
+        if npcGui and not npcGui.Visible then break end
+        -- Пробуем нажать кнопку диалога, если доступен firesignal
+        if npcGui and type(firesignal) == "function" then
+            local btn = npcGui:FindFirstChild("ButtonOverlay", true)
+            if btn and btn:IsA("GuiButton") then
+                pcall(firesignal, btn.MouseButton1Click)
+            end
+        end
+        if VirtualInputManager then
+            pcall(function()
+                VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.E, false, game)
+                task.wait(0.06)
+                VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.E, false, game)
+            end)
+        end
+        task.wait(0.45)
+    end
+end
+
+function QuestSystem.InteractNPC(npcName, reasonLabel)
     local pos = QuestSystem.FindNPCPosition(npcName)
-    if not pos then return false end
-    State.Status = "Квест готов -> к " .. tostring(npcName)
-    local arrived = Movement.PathfindTo(pos, function() return (not IsAnyModeActive()) or (not Config.AutoQuests) end, 9.0, 4)
-    if arrived and VirtualInputManager then
-        for _ = 1, 3 do
+    if not pos then
+        State.QuestStatus = "NPC не найден: " .. tostring(npcName)
+        return false
+    end
+    State.Status = string.format("%s -> %s", reasonLabel or "Квест", tostring(npcName))
+    local arrived = Movement.PathfindTo(pos, function() return (not IsAnyModeActive()) or (not Config.AutoQuests) end, 10.0, 4)
+    if not arrived then return false end
+    -- Открываем диалог
+    if VirtualInputManager then
+        pcall(function()
+            VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.E, false, game)
+            task.wait(0.08)
+            VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.E, false, game)
+        end)
+    end
+    task.wait(0.55)
+    -- Пролистываем реплики диалога до закрытия (берём / сдаём квест)
+    if IsNPCDialogOpen() then
+        AdvanceNPCDialog(18)
+    else
+        -- Повторное нажатие E, если с первого раза не открылось
+        if VirtualInputManager then
             pcall(function()
                 VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.E, false, game)
                 task.wait(0.08)
                 VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.E, false, game)
             end)
-            task.wait(0.45)
         end
-        return true
+        task.wait(0.55)
+        if IsNPCDialogOpen() then
+            AdvanceNPCDialog(18)
+        end
     end
-    return false
+    return true
 end
 
 -- Возвращает приоритетное действие из активных квестов: claim | mob | field | convert | token | nil
@@ -1415,6 +1488,26 @@ function QuestSystem.GetNextAction()
                     elseif t.kind == "token" then
                         return { action = "field", field = Config.SelectedField, useGoo = t.useGoo, title = q.title, raw = t.raw }
                     end
+                end
+            end
+        end
+    end
+    -- 3. Если у выбранного NPC нет активного квеста — идём взять новый
+    if Config.AutoTakeQuests then
+        local activeByNPC = {}
+        for _, q in ipairs(State.ActiveQuests) do
+            if q.npc then activeByNPC[q.npc] = true end
+        end
+        local npcOrder = {
+            "Black Bear", "Mother Bear", "Brown Bear", "Panda Bear",
+            "Science Bear", "Polar Bear", "Spirit Bear", "Onett",
+            "Bucko Bee", "Riley Bee",
+        }
+        for _, npcName in ipairs(npcOrder) do
+            if Config.QuestNPCList[npcName] and not activeByNPC[npcName] then
+                local lastTry = State.LastNPCTakeTick[npcName] or 0
+                if (now - lastTry) >= 60 then
+                    return { action = "take", npc = npcName }
                 end
             end
         end
@@ -1741,9 +1834,15 @@ task.spawn(function()
                 if questAction then
                     if questAction.action == "claim" then
                         State.QuestStatus = "Сдаю: " .. tostring(questAction.npc)
-                        local claimed = QuestSystem.InteractNPC(questAction.npc)
+                        local claimed = QuestSystem.InteractNPC(questAction.npc, "Сдаю квест")
                         State.LastNPCClaimTick[questAction.npc] = os.clock()
                         if claimed then State.LastQuestScanTick = 0 end
+                        questHandled = true
+                    elseif questAction.action == "take" then
+                        State.QuestStatus = "Беру квест: " .. tostring(questAction.npc)
+                        local took = QuestSystem.InteractNPC(questAction.npc, "Беру квест")
+                        State.LastNPCTakeTick[questAction.npc] = os.clock()
+                        if took then State.LastQuestScanTick = 0 end
                         questHandled = true
                     elseif questAction.action == "convert" then
                         State.QuestStatus = "Конвертация для квеста"
@@ -1785,9 +1884,16 @@ task.spawn(function()
                     continue
                 end
 
-                -- Если включены только боссы (без AutoFarm и AutoQuests) и босс не заспавнен — не уходим фармить поле
+                -- Если включены только боссы (без AutoFarm и AutoQuests) — не уходим фармить поле
                 if (not Config.AutoFarm) and (not Config.AutoQuests) and Config.AutoBosses then
                     State.Status = State.BossStatus
+                    task.wait(0.5)
+                    continue
+                end
+
+                -- Если включены только квесты (без AutoFarm) и нет активной задачи на поле — не уходим в SelectedField
+                if (not Config.AutoFarm) and Config.AutoQuests and (not questAction) then
+                    State.Status = State.QuestStatus
                     task.wait(0.5)
                     continue
                 end
@@ -2323,8 +2429,17 @@ local function CreateUI()
     local qbPage = CreateTab("Квесты/Боссы", 138)
     AddSectionLabel(qbPage, "Авто-квесты (чтение задач из UI)")
     AddToggle(qbPage, "Включить авто-квесты", Config, "AutoQuests")
+    AddToggle(qbPage, "Авто-взятие новых квестов", Config, "AutoTakeQuests")
     AddToggle(qbPage, "Сдавать только готовые квесты", Config, "AutoClaimQuests")
     local questStatusLbl = AddSectionLabel(qbPage, "Квесты: " .. State.QuestSummaryText, Theme.Muted)
+    AddSectionLabel(qbPage, "Медведи для авто-квестов")
+    for _, npcName in ipairs({
+        "Black Bear", "Mother Bear", "Brown Bear", "Panda Bear",
+        "Science Bear", "Polar Bear", "Spirit Bear", "Onett",
+        "Bucko Bee", "Riley Bee",
+    }) do
+        AddToggle(qbPage, npcName, Config.QuestNPCList, npcName)
+    end
 
     AddSectionLabel(qbPage, "Фарм боссов (без NoClip)")
     AddToggle(qbPage, "Включить фарм боссов", Config, "AutoBosses")
