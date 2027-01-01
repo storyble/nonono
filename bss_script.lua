@@ -1072,11 +1072,31 @@ local function MatchNPCName(text)
     return nil
 end
 
+local FieldAliasesRU = {
+    { field = "Sunflower Field",     keys = { "sunflower", "подсолнух" } },
+    { field = "Dandelion Field",     keys = { "dandelion", "одуванчик" } },
+    { field = "Mushroom Field",      keys = { "mushroom", "гриб" } },
+    { field = "Blue Flower Field",   keys = { "blue flower", "син%w* цвет", "голуб%w* цвет" } },
+    { field = "Clover Field",        keys = { "clover", "клевер" } },
+    { field = "Spider Field",        keys = { "spider field", "пауч", "паук" } },
+    { field = "Strawberry Field",    keys = { "strawberry", "клубни" } },
+    { field = "Bamboo Field",        keys = { "bamboo", "бамбук" } },
+    { field = "Pineapple Patch",     keys = { "pineapple", "ананас" } },
+    { field = "Stump Field",         keys = { "stump field", "пн[яе]", "пень", "пенёк" } },
+    { field = "Cactus Field",        keys = { "cactus", "кактус" } },
+    { field = "Pumpkin Patch",       keys = { "pumpkin", "тыкв" } },
+    { field = "Pine Tree Forest",    keys = { "pine tree", "pine forest", "соснов", "сосен" } },
+    { field = "Rose Field",          keys = { "rose field", "розов", "роз[ыу] " , "с поля роз" } },
+    { field = "Mountain Top Field",  keys = { "mountain top", "mountain", "горн%w* вершин", "вершин%w* гор" } },
+    { field = "Pepper Patch",        keys = { "pepper", "перц", "перец" } },
+    { field = "Coconut Field",       keys = { "coconut", "кокос" } },
+}
+
 local function MatchFieldNameInText(text)
     if not text then return nil end
     local low = string.lower(text)
     local allFields = WorldQuery.GetAllFieldNames()
-    -- Сначала проверяем полное название (более длинные имеют приоритет)
+    -- 1. Точное/частичное совпадение с реальными именами из Workspace.FlowerZones
     table.sort(allFields, function(a, b) return #a > #b end)
     for _, field in ipairs(allFields) do
         local fLow = string.lower(field)
@@ -1088,13 +1108,21 @@ local function MatchFieldNameInText(text)
             return field
         end
     end
+    -- 2. Русские и сокращённые названия полей (автоперевод Roblox)
+    for _, entry in ipairs(FieldAliasesRU) do
+        for _, key in ipairs(entry.keys) do
+            if string.find(low, key) then
+                return entry.field
+            end
+        end
+    end
     return nil
 end
 
 local function MatchMobTargetInText(text)
     if not text then return nil end
     local low = string.lower(text)
-    if not (string.find(low, "defeat", 1, true) or string.find(low, "kill", 1, true) or string.find(low, "battle", 1, true) or string.find(low, "побед", 1, true)) then
+    if not (string.find(low, "defeat", 1, true) or string.find(low, "kill", 1, true) or string.find(low, "battle", 1, true) or string.find(low, "побед", 1, true) or string.find(low, "убей", 1, true) or string.find(low, "уничтож", 1, true)) then
         return nil
     end
     for _, info in ipairs(KnownMobTargets) do
@@ -1162,7 +1190,8 @@ function QuestSystem.ClassifyObjective(text, cur, target, contextText)
         return obj
     end
 
-    if string.find(low, "convert", 1, true) and string.find(low, "pollen", 1, true) then
+    if (string.find(low, "convert", 1, true) or string.find(low, "конверт", 1, true) or string.find(low, "перераб", 1, true))
+        and (string.find(low, "pollen", 1, true) or string.find(low, "пыльц", 1, true)) then
         obj.kind = "convert"
         return obj
     end
@@ -1184,17 +1213,17 @@ function QuestSystem.ClassifyObjective(text, cur, target, contextText)
         return obj
     end
 
-    if string.find(combined, "red pollen", 1, true) then
+    if string.find(combined, "red pollen", 1, true) or string.find(combined, "красн%w* пыльц") then
         obj.kind = "field"
         obj.field = ColorFieldsMap.red[1]
         obj.fieldMatched = true
         return obj
-    elseif string.find(combined, "blue pollen", 1, true) then
+    elseif string.find(combined, "blue pollen", 1, true) or string.find(combined, "син%w* пыльц") or string.find(combined, "голуб%w* пыльц") then
         obj.kind = "field"
         obj.field = ColorFieldsMap.blue[1]
         obj.fieldMatched = true
         return obj
-    elseif string.find(combined, "white pollen", 1, true) then
+    elseif string.find(combined, "white pollen", 1, true) or string.find(combined, "бел%w* пыльц") then
         obj.kind = "field"
         obj.field = ColorFieldsMap.white[1]
         obj.fieldMatched = true
@@ -1225,6 +1254,10 @@ local function IsTaskLineText(txt)
         or string.find(low, "gather %d") ~= nil
         or string.find(low, "share %d") ~= nil
         or string.find(low, "use %d") ~= nil
+        or string.find(low, "собер%w* %d") ~= nil
+        or string.find(low, "побед%w* %d") ~= nil
+        or string.find(low, "конверт%w* %d") ~= nil
+        or string.find(low, "использ%w* %d") ~= nil
 end
 
 -- Чтение активных квестов из PlayerGui (работает даже если вкладка Quests свернута)
