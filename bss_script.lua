@@ -1227,9 +1227,12 @@ local function CreateUI()
         Muted    = Color3.fromRGB(155, 162, 180),
     }
 
+    local isMobile = UserInputService.TouchEnabled and (not UserInputService.KeyboardEnabled)
+
     local main = Instance.new("Frame")
     main.Size = UDim2.new(0, 540, 0, 420)
-    main.Position = UDim2.new(0.5, -270, 0.5, -210)
+    main.AnchorPoint = Vector2.new(0.5, 0.5)
+    main.Position = UDim2.new(0.5, 0, 0.5, 0)
     main.BackgroundColor3 = Theme.Bg
     main.BorderSizePixel = 0
     main.Active = true
@@ -1238,6 +1241,63 @@ local function CreateUI()
     local mainStroke = Instance.new("UIStroke", main)
     mainStroke.Color = Theme.Stroke
     mainStroke.Thickness = 1.2
+
+    -- Автомасштабирование под экраны телефонов / планшетов
+    local uiScale = Instance.new("UIScale")
+    uiScale.Parent = main
+    local function UpdateResponsiveScale()
+        local cam = Workspace.CurrentCamera
+        local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
+        local sx = (vp.X - 24) / 540
+        local sy = (vp.Y - 64) / 420
+        uiScale.Scale = math.clamp(math.min(sx, sy), 0.58, 1.0)
+    end
+    UpdateResponsiveScale()
+    if Workspace.CurrentCamera then
+        TrackConnection(Workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"):Connect(UpdateResponsiveScale))
+    end
+
+    -- Плавающая кнопка BSS для телефонов (работает и на ПК)
+    local floatBtn = Instance.new("TextButton")
+    floatBtn.Name = "BSS_MobileToggle"
+    floatBtn.Size = UDim2.new(0, isMobile and 54 or 46, 0, isMobile and 54 or 46)
+    floatBtn.Position = UDim2.new(0, 12, 0.35, 0)
+    floatBtn.BackgroundColor3 = Theme.Header
+    floatBtn.Text = "BSS"
+    floatBtn.TextColor3 = Theme.Accent
+    floatBtn.Font = Enum.Font.GothamBold
+    floatBtn.TextSize = isMobile and 15 or 13
+    floatBtn.Active = true
+    floatBtn.Parent = screen
+    Instance.new("UICorner", floatBtn).CornerRadius = UDim.new(1, 0)
+    local floatStroke = Instance.new("UIStroke", floatBtn)
+    floatStroke.Color = Theme.Accent
+    floatStroke.Thickness = 1.6
+
+    local fDragging, fMoved, fStart, fPos = false, false, nil, nil
+    TrackConnection(floatBtn.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            fDragging = true
+            fMoved = false
+            fStart = input.Position
+            fPos = floatBtn.Position
+        end
+    end))
+    TrackConnection(UserInputService.InputChanged:Connect(function(input)
+        if fDragging and fStart and fPos and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+            local delta = input.Position - fStart
+            if delta.Magnitude > 6 then fMoved = true end
+            floatBtn.Position = UDim2.new(fPos.X.Scale, fPos.X.Offset + delta.X, fPos.Y.Scale, fPos.Y.Offset + delta.Y)
+        end
+    end))
+    TrackConnection(UserInputService.InputEnded:Connect(function(input)
+        if fDragging and (input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch) then
+            fDragging = false
+            if not fMoved then
+                main.Visible = not main.Visible
+            end
+        end
+    end))
 
     local header = Instance.new("Frame")
     header.Size = UDim2.new(1, 0, 0, 42)
@@ -1330,7 +1390,7 @@ local function CreateUI()
     statusLbl.Size = UDim2.new(1, -24, 0, 24)
     statusLbl.Position = UDim2.new(0, 12, 1, -28)
     statusLbl.BackgroundTransparency = 1
-    statusLbl.Text = "Статус: Ожидание | RightShift — скрыть меню"
+    statusLbl.Text = isMobile and "Статус: Ожидание | Кнопка BSS — скрыть" or "Статус: Ожидание | RightShift / BSS — скрыть"
     statusLbl.TextColor3 = Theme.Muted
     statusLbl.Font = Enum.Font.Gotham
     statusLbl.TextSize = 12
@@ -1458,13 +1518,13 @@ local function CreateUI()
         lbl.Parent = holder
 
         local track = Instance.new("Frame")
-        track.Size = UDim2.new(1, -16, 0, 8)
-        track.Position = UDim2.new(0, 8, 0, 28)
+        track.Size = UDim2.new(1, -16, 0, isMobile and 14 or 10)
+        track.Position = UDim2.new(0, 8, 0, isMobile and 24 or 26)
         track.BackgroundColor3 = Theme.Inactive
         track.BorderSizePixel = 0
         track.Active = true
         track.Parent = holder
-        Instance.new("UICorner", track).CornerRadius = UDim.new(0, 4)
+        Instance.new("UICorner", track).CornerRadius = UDim.new(0, 6)
 
         local initRatio = math.clamp(((tbl[key] or minVal) - minVal) / math.max(1, maxVal - minVal), 0, 1)
         local fill = Instance.new("Frame")
@@ -1641,7 +1701,8 @@ local function CreateUI()
             local gained = math.max(0, h - (State.StartHoney or h))
             local hpm = gained / elapsedMin
 
-            statusLbl.Text = string.format("Статус: %s | Пыльца: %s/%s | RightShift — скрыть", State.Status, FormatNumber(p), FormatNumber(c))
+            local hint = isMobile and "BSS" or "RightShift / BSS"
+            statusLbl.Text = string.format("Статус: %s | Пыльца: %s/%s | %s — скрыть", State.Status, FormatNumber(p), FormatNumber(c), hint)
             statsLbl.Text = string.format(
                 "Мёд: +%s (%s/мин) | Токены: %d | Конверт.: %d",
                 FormatNumber(gained), FormatNumber(hpm), State.TokensCollected, State.Conversions
