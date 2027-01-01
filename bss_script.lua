@@ -502,14 +502,10 @@ function Movement.TryGlideTo(targetPos, abortCheck, stopDist)
         end
     end
 
-    -- Начальное направление и прыжок прямо к цели
+    -- Начальный прыжок и вектор в мировых координатах (без CFrame.lookAt, который конфликтует с глайдером)
     local startDir = Vector3.new(targetPos.X - root.Position.X, 0, targetPos.Z - root.Position.Z)
     if startDir.Magnitude > 0.1 then
-        startDir = startDir.Unit
-        pcall(function()
-            root.CFrame = CFrame.lookAt(root.Position, root.Position + startDir)
-        end)
-        hum:Move(startDir, false)
+        hum:Move(startDir.Unit, false)
     end
     hum.Jump = true
     task.wait(0.24)
@@ -523,25 +519,27 @@ function Movement.TryGlideTo(targetPos, abortCheck, stopDist)
     local glideStart = os.clock()
     local maxGlideTime = 7.0
     local landedFrames = 0
-    local arrived = false
     while IsAlive() and (os.clock() - glideStart) < maxGlideTime do
         if abortCheck and abortCheck() then break end
         local delta = Vector3.new(targetPos.X - root.Position.X, 0, targetPos.Z - root.Position.Z)
         local curFlat = delta.Magnitude
-        if curFlat <= (stopDist or 9.0) then
-            arrived = true
+        local yDiff = math.abs(root.Position.Y - targetPos.Y)
+        local onGround = hum.FloorMaterial ~= Enum.Material.Air
+
+        -- Считаем долетел ТОЛЬКО если уже на земле или почти на одной высоте с целью
+        if curFlat <= (stopDist or 9.0) and (onGround or yDiff <= 6.5) then
             break
         end
-        -- Прямой вектор движения в мировых координатах (без вращения от hum:MoveTo в воздухе)
-        local dir = delta.Unit
-        pcall(function()
-            root.CFrame = CFrame.lookAt(root.Position, root.Position + dir)
-        end)
-        hum:Move(dir, false)
 
-        if hum.FloorMaterial == Enum.Material.Air then
+        if curFlat > 1.5 then
+            hum:Move(delta.Unit, false)
+        else
+            -- Уже над точкой: прекращаем лететь дальше, ждём приземления вниз
+            hum:Move(Vector3.zero, false)
+        end
+
+        if not onGround then
             landedFrames = 0
-            -- Если парашют ещё не раскрылся / сбросился, пробуем снова
             if root.AssemblyLinearVelocity.Y < -14 and (os.clock() - State.LastGliderTick) >= 1.2 then
                 Movement.DeployParachute()
             end
@@ -549,12 +547,14 @@ function Movement.TryGlideTo(targetPos, abortCheck, stopDist)
             landedFrames = landedFrames + 1
             if landedFrames >= 3 then break end
         end
-        task.wait(0.03)
+        task.wait(0.04)
     end
 
     restoreControl()
-    if arrived then return true end
-    return IsAlive() and (Vector3.new(targetPos.X - root.Position.X, 0, targetPos.Z - root.Position.Z).Magnitude <= (stopDist or 9.0) + 3.0)
+    if not IsAlive() then return false end
+    local finalFlat = Vector3.new(targetPos.X - root.Position.X, 0, targetPos.Z - root.Position.Z).Magnitude
+    local finalY = math.abs(root.Position.Y - targetPos.Y)
+    return hum.FloorMaterial ~= Enum.Material.Air and finalFlat <= (stopDist or 9.0) + 3.0 and finalY <= 8.0
 end
 
 function Movement.PathfindTo(targetPos, abortCheck, stopDist, maxRetries)
@@ -632,9 +632,7 @@ function Movement.PathfindTo(targetPos, abortCheck, stopDist, maxRetries)
                 if wp.Action == Enum.PathWaypointAction.Jump then
                     hum.Jump = true
                 end
-                if Config.UseParachute and (root.Position.Y - targetPos.Y) >= (Config.ParachuteMinDrop or 10) and hum.FloorMaterial == Enum.Material.Air then
-                    Movement.DeployParachute()
-                end
+
                 if not Movement.MoveToPointDirect(wp.Position, 3.0, 4.2) then
                     break
                 end
@@ -2339,8 +2337,17 @@ task.spawn(function()
                 local hive = WorldQuery.FindOwnedHive()
                 local hivePos = WorldQuery.GetHiveStandPosition(hive)
                 if hivePos then
-                    local reached = Movement.PathfindTo(hivePos, function() return not IsAnyModeActive() end, 8.5, 4)
+                    local reached = Movement.PathfindTo(hivePos, function() return not IsAnyModeActive() end, 7.5, 4)
                     if reached and IsAlive() then
+                        -- Ждём приземления, если прилетели с парашюта, чтобы не запускать конверт в воздухе
+                        local landWait = os.clock()
+                        while IsAlive() and State.Humanoid.FloorMaterial == Enum.Material.Air and (os.clock() - landWait) < 3.5 do
+                            task.wait(0.08)
+                        end
+                        if (State.RootPart.Position - hivePos).Magnitude > 14 or math.abs(State.RootPart.Position.Y - hivePos.Y) > 10 then
+                            State.Status = "Улей: уточняю позицию"
+                            Movement.MoveToPointDirect(hivePos, 3.0, 5.0)
+                        end
                         Actions.TriggerConvert()
                         local convStart = os.clock()
                         local lastPollen = pollen
@@ -2358,6 +2365,9 @@ task.spawn(function()
                             if curP < lastPollen then
                                 lastPollen = curP
                                 lastDropTime = os.clock()
+                            elseif (os.clock() - lastDropTime) >= 10.0 then
+                                -- Пыльца не падает 10с — вероятно, не дошли до пэда улья: выходим и перепрокладываем путь
+                                break
                             elseif (os.clock() - lastDropTime) >= 5.0 then
                                 -- Если конвертация зависла, повторно запускаем
                                 Actions.TriggerConvert()
