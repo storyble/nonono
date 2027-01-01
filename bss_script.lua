@@ -1136,8 +1136,10 @@ local function FindQuestsContainer()
     return nil
 end
 
-function QuestSystem.ClassifyObjective(text, cur, target)
+function QuestSystem.ClassifyObjective(text, cur, target, contextText)
     local low = string.lower(text or "")
+    local ctxLow = string.lower(contextText or "")
+    local combined = (ctxLow ~= "" and (low .. " " .. ctxLow)) or low
     local done = (target and target > 0 and cur and cur >= target) or string.find(low, "complete", 1, true) ~= nil
 
     local obj = {
@@ -1149,10 +1151,11 @@ function QuestSystem.ClassifyObjective(text, cur, target)
         field = nil,
         mobInfo = nil,
         useGoo = false,
+        fieldMatched = false,
     }
     if done then return obj end
 
-    local mobInfo = MatchMobTargetInText(low)
+    local mobInfo = MatchMobTargetInText(low) or MatchMobTargetInText(combined)
     if mobInfo then
         obj.kind = "mob"
         obj.mobInfo = mobInfo
@@ -1164,14 +1167,15 @@ function QuestSystem.ClassifyObjective(text, cur, target)
         return obj
     end
 
-    if string.find(low, "goo", 1, true) then
+    if string.find(combined, "goo", 1, true) then
         obj.useGoo = true
     end
 
-    local field = MatchFieldNameInText(low)
+    local field = MatchFieldNameInText(low) or MatchFieldNameInText(ctxLow)
     if field then
         obj.kind = "field"
         obj.field = field
+        obj.fieldMatched = true
         return obj
     end
 
@@ -1180,22 +1184,26 @@ function QuestSystem.ClassifyObjective(text, cur, target)
         return obj
     end
 
-    if string.find(low, "red pollen", 1, true) then
+    if string.find(combined, "red pollen", 1, true) then
         obj.kind = "field"
-        obj.field = PickColorField("red")
+        obj.field = ColorFieldsMap.red[1]
+        obj.fieldMatched = true
         return obj
-    elseif string.find(low, "blue pollen", 1, true) then
+    elseif string.find(combined, "blue pollen", 1, true) then
         obj.kind = "field"
-        obj.field = PickColorField("blue")
+        obj.field = ColorFieldsMap.blue[1]
+        obj.fieldMatched = true
         return obj
-    elseif string.find(low, "white pollen", 1, true) then
+    elseif string.find(combined, "white pollen", 1, true) then
         obj.kind = "field"
-        obj.field = PickColorField("white")
+        obj.field = ColorFieldsMap.white[1]
+        obj.fieldMatched = true
         return obj
     end
 
+    -- Поле в тексте задачи не указано — НЕ привязываемся скрыто к SelectedField
     obj.kind = "pollen"
-    obj.field = Config.SelectedField
+    obj.field = nil
     return obj
 end
 
@@ -1250,12 +1258,14 @@ function QuestSystem.ScanActiveQuests()
                 local allDone = true
                 local hasTask = false
 
-                for _, txt in ipairs(labels) do
+                local fullBoxText = table.concat(labels, " | ")
+                for i, txt in ipairs(labels) do
                     if not npcName then npcName = MatchNPCName(txt) end
                     if IsTaskLineText(txt) then
                         hasTask = true
                         local cur, tgt = ParseProgressFromText(txt)
-                        local obj = QuestSystem.ClassifyObjective(txt, cur, tgt)
+                        local ctx = labels[i - 1] or fullBoxText
+                        local obj = QuestSystem.ClassifyObjective(txt, cur, tgt, ctx)
                         if not obj.done then allDone = false end
                         table.insert(tasks, obj)
                     end
@@ -1284,7 +1294,7 @@ function QuestSystem.ScanActiveQuests()
                 if not fallbackNPC then fallbackNPC = MatchNPCName(clean) end
                 if IsTaskLineText(clean) then
                     local cur, tgt = ParseProgressFromText(clean)
-                    local obj = QuestSystem.ClassifyObjective(clean, cur, tgt)
+                    local obj = QuestSystem.ClassifyObjective(clean, cur, tgt, "")
                     if not obj.done then allDone = false end
                     table.insert(fallbackTasks, obj)
                 end
@@ -1318,6 +1328,8 @@ function QuestSystem.ScanActiveQuests()
                         detail = " -> " .. t.field .. prog
                     elseif t.kind == "convert" then
                         detail = " -> конверт." .. prog
+                    else
+                        detail = " -> [любое поле] " .. tostring(t.raw)
                     end
                     break
                 end
@@ -1548,8 +1560,8 @@ function QuestSystem.GetNextAction()
                         return { action = "convert", title = q.title, raw = t.raw }
                     elseif t.field then
                         return { action = "field", field = t.field, useGoo = t.useGoo, npc = q.npc, title = q.title, raw = t.raw }
-                    elseif t.kind == "token" then
-                        return { action = "field", field = Config.SelectedField, useGoo = t.useGoo, title = q.title, raw = t.raw }
+                    elseif t.kind == "token" or t.kind == "pollen" then
+                        return { action = "field", field = Config.SelectedField, useGoo = t.useGoo, npc = q.npc, title = q.title, raw = t.raw, anyField = true }
                     end
                 end
             end
@@ -2004,8 +2016,11 @@ task.spawn(function()
                         local fieldPos = fieldPart.Position + Vector3.new(0, 2.5, 0)
                         local maxHalf = math.max(fieldPart.Size.X, fieldPart.Size.Z) * 0.62
 
+                        local statusTag = (questAction and questAction.action == "field")
+                            and string.format("[Квест: %s] ", tostring(questAction.npc or questAction.title or "активный"))
+                            or ""
                         if (State.RootPart.Position - fieldPos).Magnitude > maxHalf then
-                            State.Status = "Путь к полю: " .. activeFieldName
+                            State.Status = statusTag .. "Путь к полю: " .. activeFieldName
                             local arrived = Movement.PathfindTo(fieldPos, function() return not IsAnyModeActive() end, 10, 4)
                             if arrived then
                                 Actions.TryPlaceSprinkler(fieldPart.Position)
@@ -2016,10 +2031,6 @@ task.spawn(function()
                                 State.LastConsumableTick = os.clock()
                                 Actions.UseFieldConsumables(pollen / cap)
                             end
-
-                            local statusTag = (questAction and questAction.action == "field")
-                                and string.format("[Квест: %s] ", tostring(questAction.npc or questAction.title or "активный"))
-                                or ""
 
                             local movedToToken = false
                             if Config.CollectTokens then
@@ -2318,6 +2329,14 @@ local function CreateUI()
 
         local list = Instance.new("UIListLayout", page)
         list.Padding = UDim.new(0, 7)
+        list.SortOrder = Enum.SortOrder.LayoutOrder
+        local orderCounter = 0
+        page.ChildAdded:Connect(function(ch)
+            if ch:IsA("GuiObject") then
+                orderCounter = orderCounter + 1
+                ch.LayoutOrder = orderCounter
+            end
+        end)
         local pad = Instance.new("UIPadding", page)
         pad.PaddingTop = UDim.new(0, 8)
         pad.PaddingBottom = UDim.new(0, 8)
