@@ -229,6 +229,7 @@ local State = {
     LastGumdropsTick    = 0,
     LastSproutPos       = nil,
     LastSproutLootUntil = 0,
+    LastSproutHardStop  = 0,
     RetreatingLowHP     = false,
     LastSprinklerPos  = nil,
     LastFieldName     = nil,
@@ -675,6 +676,26 @@ function WorldQuery.GetFieldPart(fieldName)
         return field.PrimaryPart or field:FindFirstChildWhichIsA("BasePart")
     end
     return nil
+end
+
+function WorldQuery.GetFieldAtPosition(pos)
+    local zones = GetFolder(Workspace, GamePaths.FlowerZonesFolder)
+    if not zones or not pos then return nil end
+    local best, bestDist = nil, math.huge
+    for _, child in ipairs(zones:GetChildren()) do
+        local part = child:IsA("BasePart") and child or (child:IsA("Model") and (child.PrimaryPart or child:FindFirstChildWhichIsA("BasePart")))
+        if part and math.abs(pos.Y - part.Position.Y) <= 18 then
+            local halfX = (part.Size.X * 0.5) + 4
+            local halfZ = (part.Size.Z * 0.5) + 4
+            if math.abs(pos.X - part.Position.X) <= halfX and math.abs(pos.Z - part.Position.Z) <= halfZ then
+                local d = (pos - part.Position).Magnitude
+                if d < bestDist then
+                    best, bestDist = part, d
+                end
+            end
+        end
+    end
+    return best
 end
 
 function WorldQuery.GetAllFieldNames()
@@ -2330,7 +2351,7 @@ task.spawn(function()
 
             local pollen, cap = GetPollenAndCapacity()
 
-            local sweepingSproutLoot = State.LastSproutPos ~= nil and os.clock() < State.LastSproutLootUntil
+            local sweepingSproutLoot = Config.AutoSprouts and State.LastSproutPos ~= nil and os.clock() < State.LastSproutLootUntil and os.clock() < (State.LastSproutHardStop or 0)
             -- Авто-конвертация у улья (не уходим посреди лут-дождя от ростка!)
             if Config.AutoConvert and (not sweepingSproutLoot) and (pollen / cap) >= Config.ConvertThreshold then
                 State.Status = "Путь к улью (конвертация)"
@@ -2523,20 +2544,31 @@ task.spawn(function()
                 local lootCenterPos = nil
                 local isPostPopLoot = false
                 if sprout then
+                    local now = os.clock()
                     State.LastSproutPos = Movement.GetGroundPointNear(sprout.pos, 4)
-                    State.LastSproutLootUntil = os.clock() + 12.0
+                    State.LastSproutLootUntil = now + 10.0
+                    State.LastSproutHardStop = now + 18.0
                     lootCenterPos = State.LastSproutPos
-                elseif Config.AutoSprouts and State.LastSproutPos and os.clock() < State.LastSproutLootUntil then
+                elseif Config.AutoSprouts and State.LastSproutPos
+                    and os.clock() < State.LastSproutLootUntil
+                    and os.clock() < (State.LastSproutHardStop or 0) then
                     lootCenterPos = State.LastSproutPos
                     isPostPopLoot = true
                 else
                     State.LastSproutPos = nil
+                    State.LastSproutLootUntil = 0
+                    State.LastSproutHardStop = 0
                 end
 
                 if lootCenterPos then
                     if (State.RootPart.Position - lootCenterPos).Magnitude > 24 then
                         State.Status = isPostPopLoot and "Лут ростка: возврат" or "Иду к ростку (Sprout)"
-                        Movement.PathfindTo(lootCenterPos, function() return (not IsAnyModeActive()) or (not Config.AutoSprouts) end, 10, 4)
+                        local okPath = Movement.PathfindTo(lootCenterPos, function() return (not IsAnyModeActive()) or (not Config.AutoSprouts) end, 10, 4)
+                        if (not okPath) and isPostPopLoot then
+                            State.LastSproutPos = nil
+                            State.LastSproutLootUntil = 0
+                            State.LastSproutHardStop = 0
+                        end
                     else
                         if not isPostPopLoot then
                             Actions.TryPlaceSprinkler(lootCenterPos)
@@ -2547,7 +2579,10 @@ task.spawn(function()
                             end
                         end
 
-                        local fakeSproutArea = { Position = lootCenterPos, Size = Vector3.new(90, 4, 90) }
+                        -- Привязываем лут-зону ростка к РЕАЛЬНЫМ границам поля (не лезем через заборы на соседние поля!)
+                        local sproutFieldPart = WorldQuery.GetFieldAtPosition(lootCenterPos)
+                        local lootArea = sproutFieldPart or { Position = lootCenterPos, Size = Vector3.new(56, 4, 56) }
+                        local lootRadius = sproutFieldPart and math.min(Config.TokenRadius or 55, 50) or 36
                         local gotAnyToken = false
                         if Config.CollectTokens then
                             -- Непрерывная цепочка лута без пауз (до 24 токенов / 4.0с за заход)
@@ -2557,11 +2592,8 @@ task.spawn(function()
                                 if (os.clock() - chainStart) > 4.0 then break end
                                 if TryEvadeMobs() then break end
                                 Actions.TryUseGumdrops()
-                                local token = WorldQuery.GetBestToken(fakeSproutArea, 55)
+                                local token = WorldQuery.GetBestToken(lootArea, lootRadius)
                                 if not token then break end
-                                gotAnyToken = true
-                                -- Продлеваем таймер лута, пока вокруг всё ещё сыпятся токены!
-                                State.LastSproutLootUntil = os.clock() + 8.0
                                 State.Status = isPostPopLoot and "Росток: добор лута" or "Росток: сбор лута"
                                 local got = Movement.MoveToPointDirect(
                                     token.Position,
@@ -2581,20 +2613,34 @@ task.spawn(function()
                                 )
                                 State.IgnoredTokens[token] = os.clock() + (got and 1.3 or 2.5)
                                 if got or not token.Parent then
+                                    gotAnyToken = true
                                     State.TokensCollected = State.TokensCollected + 1
+                                    -- Продлеваем добор только при РЕАЛЬНОМ подборе токена (не выше HardStop)
+                                    State.LastSproutLootUntil = math.min(os.clock() + 5.0, State.LastSproutHardStop or (os.clock() + 5.0))
                                 end
                                 -- Без task.wait(): сразу бежим к следующему токену
                             end
                         end
 
                         if isPostPopLoot and (not gotAnyToken) then
-                            -- Все токены вокруг лопнувшего ростка собраны — можно идти дальше
+                            -- Достижимые токены вокруг лопнувшего ростка собраны — возвращаемся к фарму/конверту
                             State.LastSproutPos = nil
                             State.LastSproutLootUntil = 0
+                            State.LastSproutHardStop = 0
                         elseif (not gotAnyToken) and (not isPostPopLoot) then
                             State.Status = "Росток: фарм"
                             local ang = os.clock() * 2.1
                             local orbit = lootCenterPos + Vector3.new(math.cos(ang) * 8, 0, math.sin(ang) * 8)
+                            if sproutFieldPart then
+                                local fc = sproutFieldPart.Position
+                                local hx = math.max(4, (sproutFieldPart.Size.X * 0.5) - 4)
+                                local hz = math.max(4, (sproutFieldPart.Size.Z * 0.5) - 4)
+                                orbit = Vector3.new(
+                                    math.clamp(orbit.X, fc.X - hx, fc.X + hx),
+                                    orbit.Y,
+                                    math.clamp(orbit.Z, fc.Z - hz, fc.Z + hz)
+                                )
+                            end
                             Movement.MoveToPointDirect(
                                 orbit, 1.4, 3.0,
                                 function()
