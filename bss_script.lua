@@ -89,6 +89,7 @@ local Config = {
     AutoSprinkler        = false,
     SprinklerCooldown    = 25,
     CollectTokens        = true,
+    FastTokenCollect     = true,        -- Быстрая цепочка: мгновенный сброс собранного токена и опрос 0.02с
     TokenRadius          = 55,          -- 35 | 50 | 65 | 80
     PrioritizeRare       = true,
     AutoSprouts          = false,
@@ -357,12 +358,13 @@ function Movement.GetGroundPointNear(basePos, radius)
     return basePos + Vector3.new(0, 2.5, 0)
 end
 
-function Movement.MoveToPointDirect(targetPos, timeout, stopDist)
+function Movement.MoveToPointDirect(targetPos, timeout, stopDist, abortFn, pollInterval)
     if not IsAlive() then return false end
     local hum = State.Humanoid
     local root = State.RootPart
     timeout = timeout or 4.0
     stopDist = stopDist or 3.5
+    local poll = pollInterval or 0.08
 
     local startTime = os.clock()
     local lastFlatPos = Vector3.new(root.Position.X, 0, root.Position.Z)
@@ -373,6 +375,9 @@ function Movement.MoveToPointDirect(targetPos, timeout, stopDist)
     hum:MoveTo(targetPos)
 
     while IsAlive() and (os.clock() - startTime) < timeout do
+        if abortFn and abortFn() then
+            return true
+        end
         local now = os.clock()
         local curFlat = Vector3.new(root.Position.X, 0, root.Position.Z)
         local flatDist = (Vector3.new(targetPos.X, 0, targetPos.Z) - curFlat).Magnitude
@@ -417,7 +422,7 @@ function Movement.MoveToPointDirect(targetPos, timeout, stopDist)
             end
         end
 
-        task.wait(0.08)
+        task.wait(poll)
     end
     local finalFlat = (Vector3.new(targetPos.X, 0, targetPos.Z) - Vector3.new(root.Position.X, 0, root.Position.Z)).Magnitude
     return finalFlat <= (stopDist + 2.5)
@@ -609,6 +614,10 @@ function WorldQuery.GetBestToken(fieldPart, maxRadius)
                 if inBounds then
                     local dist = (tokPos - playerPos).Magnitude
                     local score = dist
+                    -- Бонус за ближний кластер (подбираем соседние токены подряд без зигзагов)
+                    if Config.FastTokenCollect and dist <= 16 then
+                        score = score * 0.82
+                    end
                     -- Приоритет цветных / способность-токенов (и токенов с текстурой BackDecal/FrontDecal)
                     if Config.PrioritizeRare then
                         local hasSpecialColor = token.Color ~= Color3.fromRGB(255, 255, 255)
@@ -830,6 +839,7 @@ local function SaveConfig()
             AutoTool         = Config.AutoTool,
             AutoSprinkler      = Config.AutoSprinkler,
             CollectTokens      = Config.CollectTokens,
+            FastTokenCollect   = Config.FastTokenCollect,
             TokenRadius        = Config.TokenRadius,
             PrioritizeRare     = Config.PrioritizeRare,
             AutoSprouts        = Config.AutoSprouts,
@@ -1847,7 +1857,13 @@ function BossSystem.EngageMonster(target, labelPrefix)
             local token = WorldQuery.GetBestToken(fakeField, 42)
             if token then
                 State.Status = string.format("%s: сбор лута (%s)", prefix, target.name)
-                local got = Movement.MoveToPointDirect(token.Position, 1.5, 3.0)
+                local got = Movement.MoveToPointDirect(
+                    token.Position,
+                    Config.FastTokenCollect and 1.1 or 1.5,
+                    Config.FastTokenCollect and 4.2 or 3.0,
+                    function() return (not token) or (not token.Parent) or token.Transparency >= 0.85 end,
+                    Config.FastTokenCollect and 0.02 or 0.06
+                )
                 if got or not token.Parent then
                     State.TokensCollected = State.TokensCollected + 1
                 else
@@ -2190,7 +2206,13 @@ task.spawn(function()
                             local token = WorldQuery.GetBestToken(sprout.part, 45)
                             if token then
                                 State.Status = "Росток: сбор лута"
-                                local got = Movement.MoveToPointDirect(token.Position, 1.8, 3.0)
+                                local got = Movement.MoveToPointDirect(
+                                    token.Position,
+                                    Config.FastTokenCollect and 1.15 or 1.8,
+                                    Config.FastTokenCollect and 4.2 or 3.0,
+                                    function() return (not token) or (not token.Parent) or token.Transparency >= 0.85 end,
+                                    Config.FastTokenCollect and 0.02 or 0.06
+                                )
                                 if got or not token.Parent then
                                     State.TokensCollected = State.TokensCollected + 1
                                 else
@@ -2234,13 +2256,23 @@ task.spawn(function()
                                 local token = WorldQuery.GetBestToken(fieldPart, Config.TokenRadius)
                                 if token then
                                     State.Status = statusTag .. "Сбор токена (" .. activeFieldName .. ")"
-                                    local got = Movement.MoveToPointDirect(token.Position, 1.8, 3.0)
+                                    local got = Movement.MoveToPointDirect(
+                                        token.Position,
+                                        Config.FastTokenCollect and 1.15 or 1.8,
+                                        Config.FastTokenCollect and 4.2 or 3.0,
+                                        function() return (not token) or (not token.Parent) or token.Transparency >= 0.85 end,
+                                        Config.FastTokenCollect and 0.02 or 0.06
+                                    )
                                     if got or not token.Parent then
                                         State.TokensCollected = State.TokensCollected + 1
                                     else
-                                        State.IgnoredTokens[token] = os.clock() + 3.0
+                                        State.IgnoredTokens[token] = os.clock() + 2.5
                                     end
                                     movedToToken = true
+                                    if Config.FastTokenCollect then
+                                        task.wait()
+                                        continue
+                                    end
                                 end
                             end
 
@@ -2697,6 +2729,7 @@ local function CreateUI()
     AddToggle(farmPage, "Авто-удар инструментом", Config, "AutoTool")
     AddToggle(farmPage, "Умный спринклер", Config, "AutoSprinkler")
     AddToggle(farmPage, "Умный сбор токенов", Config, "CollectTokens")
+    AddToggle(farmPage, "Быстрая цепочка токенов", Config, "FastTokenCollect")
     AddCycle(farmPage, "Радиус токенов", function() return {35, 50, 55, 65, 80} end, Config, "TokenRadius", function(v) return v .. " ст." end)
     AddToggle(farmPage, "Приоритет редких токенов", Config, "PrioritizeRare")
 
