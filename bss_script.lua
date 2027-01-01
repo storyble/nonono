@@ -174,6 +174,8 @@ local Config = {
     WalkSpeed            = 32,
     JumpPowerEnabled     = false,
     JumpPower            = 60,
+    UseParachute         = true,        -- Использовать парашют / глайдер на спусках и длинных переходах
+    ParachuteMinDrop     = 10,          -- Мин. перепад высоты вниз (студов) для раскрытия парашюта
     PathTimeout          = 35,
     StuckThreshold       = 1.0,
     AntiAFK              = true,
@@ -213,6 +215,7 @@ local State = {
     LastHiveTryTick   = 0,
     LastShopTick      = 0,
     LastSprinklerTick = 0,
+    LastGliderTick    = 0,
     LastSprinklerPos  = nil,
     LastFieldName     = nil,
     IgnoredTokens     = {},
@@ -433,6 +436,79 @@ function Movement.MoveToPointDirect(targetPos, timeout, stopDist, abortFn, pollI
     return finalFlat <= (stopDist + 2.5)
 end
 
+-- Раскрытие парашюта / глайдера (Space в воздухе)
+function Movement.DeployParachute()
+    if not Config.UseParachute or not IsAlive() or not VirtualInputManager then return false end
+    local now = os.clock()
+    if (now - State.LastGliderTick) < 1.1 then return false end
+    local hum = State.Humanoid
+    local root = State.RootPart
+    if hum.FloorMaterial ~= Enum.Material.Air then return false end
+    -- Раскрываем на апексе прыжка или при падении
+    if root.AssemblyLinearVelocity.Y > 6 then return false end
+    State.LastGliderTick = now
+    pcall(function()
+        VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.Space, false, game)
+        task.wait(0.06)
+        VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.Space, false, game)
+    end)
+    return true
+end
+
+-- Короткий спуск на парашюте к точке ниже игрока (без NoClip)
+function Movement.TryGlideTo(targetPos, abortCheck, stopDist)
+    if not Config.UseParachute or not IsAlive() or not VirtualInputManager then return false end
+    local root = State.RootPart
+    local hum = State.Humanoid
+    local drop = root.Position.Y - targetPos.Y
+    local flatVec = Vector3.new(targetPos.X - root.Position.X, 0, targetPos.Z - root.Position.Z)
+    local flatDist = flatVec.Magnitude
+
+    -- Планируем только при заметном перепаде высоты вниз и разумной дистанции
+    if drop < (Config.ParachuteMinDrop or 10) or flatDist < 18 or flatDist > 260 then
+        return false
+    end
+
+    -- Быстрая проверка, что впереди не сплошная стена прямо перед лицом
+    local wallParams = RaycastParams.new()
+    wallParams.FilterType = Enum.RaycastFilterType.Exclude
+    wallParams.FilterDescendantsInstances = { State.Character }
+    local wallHit = Workspace:Raycast(root.Position + Vector3.new(0, 1.5, 0), flatVec.Unit * 9, wallParams)
+    if wallHit then return false end
+
+    State.Status = "Парашют -> маршрут вниз"
+    hum:MoveTo(targetPos)
+    hum.Jump = true
+    task.wait(0.26)
+    if not IsAlive() or (abortCheck and abortCheck()) then return false end
+
+    Movement.DeployParachute()
+
+    local glideStart = os.clock()
+    local maxGlideTime = 6.5
+    local landedFrames = 0
+    while IsAlive() and (os.clock() - glideStart) < maxGlideTime do
+        if abortCheck and abortCheck() then break end
+        local curFlat = Vector3.new(targetPos.X - root.Position.X, 0, targetPos.Z - root.Position.Z).Magnitude
+        if curFlat <= (stopDist or 9.0) then
+            return true
+        end
+        hum:MoveTo(targetPos)
+        if hum.FloorMaterial == Enum.Material.Air then
+            landedFrames = 0
+            -- Если парашют ещё не раскрылся / сбросился, пробуем снова
+            if root.AssemblyLinearVelocity.Y < -14 and (os.clock() - State.LastGliderTick) >= 1.2 then
+                Movement.DeployParachute()
+            end
+        else
+            landedFrames = landedFrames + 1
+            if landedFrames >= 3 then break end
+        end
+        task.wait(0.06)
+    end
+    return IsAlive() and (Vector3.new(targetPos.X - root.Position.X, 0, targetPos.Z - root.Position.Z).Magnitude <= (stopDist or 9.0) + 3.0)
+end
+
 function Movement.PathfindTo(targetPos, abortCheck, stopDist, maxRetries)
     if not IsAlive() then return false end
     local root = State.RootPart
@@ -445,6 +521,14 @@ function Movement.PathfindTo(targetPos, abortCheck, stopDist, maxRetries)
     end
     if (root.Position - targetPos).Magnitude < 14 then
         return Movement.MoveToPointDirect(targetPos, 3.5, stopDist)
+    end
+
+    -- Если цель заметно ниже — сначала пробуем спуск на парашюте (экономит время на обходах)
+    if Config.UseParachute and (root.Position.Y - targetPos.Y) >= (Config.ParachuteMinDrop or 10) then
+        if Movement.TryGlideTo(targetPos, abortCheck, stopDist) then
+            return true
+        end
+        if not IsAlive() or (abortCheck and abortCheck()) then return false end
     end
 
     local overallStart = os.clock()
@@ -499,6 +583,9 @@ function Movement.PathfindTo(targetPos, abortCheck, stopDist, maxRetries)
                 local wp = waypoints[i]
                 if wp.Action == Enum.PathWaypointAction.Jump then
                     hum.Jump = true
+                end
+                if Config.UseParachute and (root.Position.Y - targetPos.Y) >= (Config.ParachuteMinDrop or 10) and hum.FloorMaterial == Enum.Material.Air then
+                    Movement.DeployParachute()
                 end
                 if not Movement.MoveToPointDirect(wp.Position, 3.0, 4.2) then
                     break
@@ -862,6 +949,8 @@ local function SaveConfig()
             WalkSpeed          = Config.WalkSpeed,
             JumpPowerEnabled   = Config.JumpPowerEnabled,
             JumpPower          = Config.JumpPower,
+            UseParachute       = Config.UseParachute,
+            ParachuteMinDrop   = Config.ParachuteMinDrop,
             AntiAFK            = Config.AntiAFK,
             AutoReconnect      = Config.AutoReconnect,
             WebhookEnabled     = Config.WebhookEnabled,
@@ -2871,6 +2960,8 @@ local function CreateUI()
         if not on and IsAlive() then State.Humanoid.JumpPower = State.OrigJumpPower end
     end)
     AddSlider(miscPage, "Сила прыжка (JumpPower)", 50, 120, Config, "JumpPower", "")
+    AddToggle(miscPage, "Парашют / глайдер в маршрутах", Config, "UseParachute")
+    AddSlider(miscPage, "Мин. спуск для парашюта", 5, 35, Config, "ParachuteMinDrop", " ст.")
     AddToggle(miscPage, "Wealth Clock (раз в час)", Config, "AutoWealthClock")
     AddToggle(miscPage, "Авто-диспенсеры и бустеры", Config, "AutoDispensers")
     AddToggle(miscPage, "Анти-АФК", Config, "AntiAFK")
