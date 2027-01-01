@@ -1048,18 +1048,29 @@ local ColorFieldsMap = {
 
 local function CleanNumberStr(s)
     if not s then return nil end
-    local stripped = string.gsub(s, "[,%s]", "")
+    -- Убираем разделители разрядов: пробелы, запятые и точки в формате 9.287 / 25.000
+    local stripped = string.gsub(s, "[,.%s]", "")
     return tonumber(stripped)
 end
 
 local function ParseProgressFromText(text)
     if not text then return nil, nil end
-    local a, b = string.match(text, "([%d,]+)%s*/%s*([%d,]+)")
+    local a, b = string.match(text, "([%d,.]+)%s*/%s*([%d,.]+)")
     if a and b then
         return CleanNumberStr(a), CleanNumberStr(b)
     end
     return nil, nil
 end
+
+local NPCAliasesRU = {
+    { npc = "Brown Bear",   keys = { "бурый медведь", "бурому медведю", "brown bear" } },
+    { npc = "Black Bear",   keys = { "черный медведь", "чёрный медведь", "black bear" } },
+    { npc = "Mother Bear",  keys = { "мать медведь", "медведь-мама", "мама-медведь", "mother bear" } },
+    { npc = "Panda Bear",   keys = { "панда", "panda bear" } },
+    { npc = "Science Bear", keys = { "научный медведь", "science bear" } },
+    { npc = "Polar Bear",   keys = { "полярный медведь", "polar bear" } },
+    { npc = "Spirit Bear",  keys = { "дух медведь", "медведь-дух", "spirit bear" } },
+}
 
 local function MatchNPCName(text)
     if not text then return nil end
@@ -1069,25 +1080,33 @@ local function MatchNPCName(text)
             return npc
         end
     end
+    for _, entry in ipairs(NPCAliasesRU) do
+        for _, key in ipairs(entry.keys) do
+            if string.find(low, key, 1, true) then
+                return entry.npc
+            end
+        end
+    end
     return nil
 end
 
+-- Простые подстроки (plain=true): в Luau класс %w НЕ матчит кириллицу!
 local FieldAliasesRU = {
     { field = "Sunflower Field",     keys = { "sunflower", "подсолнух" } },
     { field = "Dandelion Field",     keys = { "dandelion", "одуванчик" } },
     { field = "Mushroom Field",      keys = { "mushroom", "гриб" } },
-    { field = "Blue Flower Field",   keys = { "blue flower", "син%w* цвет", "голуб%w* цвет" } },
+    { field = "Blue Flower Field",   keys = { "blue flower", "синих цвет", "синие цвет", "синего цвет", "синий цвет", "голуб" } },
     { field = "Clover Field",        keys = { "clover", "клевер" } },
-    { field = "Spider Field",        keys = { "spider field", "пауч", "паук" } },
+    { field = "Spider Field",        keys = { "spider field", "пауч", "поля паук", "паучье" } },
     { field = "Strawberry Field",    keys = { "strawberry", "клубни" } },
     { field = "Bamboo Field",        keys = { "bamboo", "бамбук" } },
     { field = "Pineapple Patch",     keys = { "pineapple", "ананас" } },
-    { field = "Stump Field",         keys = { "stump field", "пн[яе]", "пень", "пенёк" } },
+    { field = "Stump Field",         keys = { "stump field", "пень", "пенёк", "пне", "пня" } },
     { field = "Cactus Field",        keys = { "cactus", "кактус" } },
     { field = "Pumpkin Patch",       keys = { "pumpkin", "тыкв" } },
     { field = "Pine Tree Forest",    keys = { "pine tree", "pine forest", "соснов", "сосен" } },
-    { field = "Rose Field",          keys = { "rose field", "розов", "роз[ыу] " , "с поля роз" } },
-    { field = "Mountain Top Field",  keys = { "mountain top", "mountain", "горн%w* вершин", "вершин%w* гор" } },
+    { field = "Rose Field",          keys = { "rose field", "розов", "поля роз", "с роз" } },
+    { field = "Mountain Top Field",  keys = { "mountain top", "mountain", "горн", "вершин" } },
     { field = "Pepper Patch",        keys = { "pepper", "перц", "перец" } },
     { field = "Coconut Field",       keys = { "coconut", "кокос" } },
 }
@@ -1095,8 +1114,16 @@ local FieldAliasesRU = {
 local function MatchFieldNameInText(text)
     if not text then return nil end
     local low = string.lower(text)
+    -- 1. Русские и английские алиасы (plain=true, без ASCII-%w проблем)
+    for _, entry in ipairs(FieldAliasesRU) do
+        for _, key in ipairs(entry.keys) do
+            if string.find(low, key, 1, true) then
+                return entry.field
+            end
+        end
+    end
+    -- 2. Реальные имена из Workspace.FlowerZones
     local allFields = WorldQuery.GetAllFieldNames()
-    -- 1. Точное/частичное совпадение с реальными именами из Workspace.FlowerZones
     table.sort(allFields, function(a, b) return #a > #b end)
     for _, field in ipairs(allFields) do
         local fLow = string.lower(field)
@@ -1106,14 +1133,6 @@ local function MatchFieldNameInText(text)
         local short = string.gsub(fLow, "%s+field$", "")
         if #short >= 4 and string.find(low, short, 1, true) then
             return field
-        end
-    end
-    -- 2. Русские и сокращённые названия полей (автоперевод Roblox)
-    for _, entry in ipairs(FieldAliasesRU) do
-        for _, key in ipairs(entry.keys) do
-            if string.find(low, key) then
-                return entry.field
-            end
         end
     end
     return nil
@@ -1168,7 +1187,11 @@ function QuestSystem.ClassifyObjective(text, cur, target, contextText)
     local low = string.lower(text or "")
     local ctxLow = string.lower(contextText or "")
     local combined = (ctxLow ~= "" and (low .. " " .. ctxLow)) or low
-    local done = (target and target > 0 and cur and cur >= target) or string.find(low, "complete", 1, true) ~= nil
+    local done = (target and target > 0 and cur and cur >= target)
+        or string.find(low, "complete", 1, true) ~= nil
+        or string.find(low, "завершено", 1, true) ~= nil
+        or string.find(low, "задание выполнено", 1, true) ~= nil
+        or string.find(low, "выполнено", 1, true) ~= nil
 
     local obj = {
         raw = text or "",
@@ -1213,17 +1236,17 @@ function QuestSystem.ClassifyObjective(text, cur, target, contextText)
         return obj
     end
 
-    if string.find(combined, "red pollen", 1, true) or string.find(combined, "красн%w* пыльц") then
+    if string.find(combined, "red pollen", 1, true) or string.find(combined, "красн", 1, true) then
         obj.kind = "field"
         obj.field = ColorFieldsMap.red[1]
         obj.fieldMatched = true
         return obj
-    elseif string.find(combined, "blue pollen", 1, true) or string.find(combined, "син%w* пыльц") or string.find(combined, "голуб%w* пыльц") then
+    elseif string.find(combined, "blue pollen", 1, true) or string.find(combined, "син", 1, true) or string.find(combined, "голуб", 1, true) then
         obj.kind = "field"
         obj.field = ColorFieldsMap.blue[1]
         obj.fieldMatched = true
         return obj
-    elseif string.find(combined, "white pollen", 1, true) or string.find(combined, "бел%w* пыльц") then
+    elseif string.find(combined, "white pollen", 1, true) or string.find(combined, "бел", 1, true) then
         obj.kind = "field"
         obj.field = ColorFieldsMap.white[1]
         obj.fieldMatched = true
@@ -1254,10 +1277,10 @@ local function IsTaskLineText(txt)
         or string.find(low, "gather %d") ~= nil
         or string.find(low, "share %d") ~= nil
         or string.find(low, "use %d") ~= nil
-        or string.find(low, "собер%w* %d") ~= nil
-        or string.find(low, "побед%w* %d") ~= nil
-        or string.find(low, "конверт%w* %d") ~= nil
-        or string.find(low, "использ%w* %d") ~= nil
+        or string.find(low, "собер", 1, true) ~= nil
+        or string.find(low, "побед", 1, true) ~= nil
+        or string.find(low, "конверт", 1, true) ~= nil
+        or string.find(low, "использ", 1, true) ~= nil
 end
 
 -- Чтение активных квестов из PlayerGui (работает даже если вкладка Quests свернута)
@@ -1297,8 +1320,7 @@ function QuestSystem.ScanActiveQuests()
                     if IsTaskLineText(txt) then
                         hasTask = true
                         local cur, tgt = ParseProgressFromText(txt)
-                        local ctx = labels[i - 1] or fullBoxText
-                        local obj = QuestSystem.ClassifyObjective(txt, cur, tgt, ctx)
+                        local obj = QuestSystem.ClassifyObjective(txt, cur, tgt, "")
                         if not obj.done then allDone = false end
                         table.insert(tasks, obj)
                     end
