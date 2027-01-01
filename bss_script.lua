@@ -10,7 +10,9 @@
           * Живая статистика сессии: заработанный мёд, мёд/мин, время, конвертации, токены.
       - Приоритет №1: векторное убегание от мобов с проверкой пола (Raycast).
       - Авто-покупка предметов/улучшений, авто-диспенсеры, Анти-АФК.
-      - Русский интерфейс на 3 вкладки: Фарм | Магазин | Движение и др.
+      - Авто-квесты с реальным чтением задач из UI (PlayerGui -> Quests) и выполнением (поле / цвет / моб / токены / конвертация), а не просто ходьбой к медведям.
+      - Фарм боссов (Mondo Chick, King Beetle, Tunnel Bear, Coconut Crab, Vicious Bee, Commando Chick) с орбитой и сбором лута.
+      - Русский интерфейс на 4 вкладки: Фарм | Квесты/Боссы | Магазин | Движение.
 ]]
 
 --// Защита от повторного запуска
@@ -51,6 +53,8 @@ local GamePaths = {
     HiveFolder         = "Honeycombs",           -- FILL/VERIFY: Workspace.Honeycombs
     MonstersFolder     = "Monsters",             -- FILL/VERIFY: Workspace.Monsters
     SproutsFolder      = "Sprouts",              -- FILL/VERIFY: Workspace.Sprouts
+    NPCsFolder         = "NPCs",                 -- FILL/VERIFY: Workspace.NPCs (или Workspace.NPCs / Workspace.Hive...)
+    ToysFolder         = "Toys",                 -- FILL/VERIFY: Workspace.Toys
 
     -- Статы игрока (LocalPlayer)
     CoreStatsFolder    = "CoreStats",            -- FILL/VERIFY: LocalPlayer.CoreStats
@@ -104,6 +108,24 @@ local Config = {
     AvoidMonsters        = true,
     MobSafeDistance      = 26,
     JumpOnEvade          = true,
+
+    -- Авто-квесты (чтение активных задач из UI + выполнение)
+    AutoQuests           = false,
+    AutoClaimQuests      = true,      -- Подходить к медведю ТОЛЬКО когда задача выполнена
+    QuestScanInterval    = 2.0,
+
+    -- Фарм боссов
+    AutoBosses           = false,
+    BossOrbitRadius      = 16,
+    BossLootSeconds      = 5.0,
+    BossList = {
+        ["Mondo Chick"]    = true,
+        ["King Beetle"]    = true,
+        ["Tunnel Bear"]    = true,
+        ["Coconut Crab"]   = false,
+        ["Vicious Bee"]    = true,
+        ["Commando Chick"] = false,
+    },
 
     -- Авто-покупка предметов и улучшений
     AutoBuyEnabled       = false,
@@ -184,7 +206,18 @@ local State = {
     SpiralAngle       = 0,
     SpiralRadius      = 4,
     SnakeRow          = -1,
+    SnakeCol          = -1,
     SnakeDir          = 1,
+    GridIndex         = 0,
+    -- Квесты и боссы
+    FightingMob       = false,
+    LastQuestScanTick = 0,
+    ActiveQuests      = {},
+    QuestStatus       = "Выкл.",
+    QuestSummaryText  = "Нет активных задач",
+    BossStatus        = "Ожидание",
+    BossCooldowns     = {},
+    LastNPCClaimTick  = {},
     -- Статистика
     SessionStart      = os.clock(),
     StartHoney        = nil,
@@ -310,39 +343,52 @@ function Movement.MoveToPointDirect(targetPos, timeout, stopDist)
     stopDist = stopDist or 3.5
 
     local startTime = os.clock()
-    local lastPos = root.Position
+    local lastFlatPos = Vector3.new(root.Position.X, 0, root.Position.Z)
     local lastProgressTime = startTime
+    local lastMoveIssueTime = startTime
     local unstuckCount = 0
 
     hum:MoveTo(targetPos)
 
     while IsAlive() and (os.clock() - startTime) < timeout do
-        local flatDist = (Vector3.new(targetPos.X, 0, targetPos.Z) - Vector3.new(root.Position.X, 0, root.Position.Z)).Magnitude
+        local now = os.clock()
+        local curFlat = Vector3.new(root.Position.X, 0, root.Position.Z)
+        local flatDist = (Vector3.new(targetPos.X, 0, targetPos.Z) - curFlat).Magnitude
         if flatDist <= stopDist then
             return true
         end
 
-        local moved = (root.Position - lastPos).Magnitude
-        if moved > 0.45 then
-            lastPos = root.Position
-            lastProgressTime = os.clock()
-        elseif (os.clock() - lastProgressTime) >= Config.StuckThreshold then
+        if (now - lastMoveIssueTime) >= 0.75 then
+            hum:MoveTo(targetPos)
+            lastMoveIssueTime = now
+        end
+
+        -- Проверяем именно горизонтальное смещение, чтобы прыжки на месте не сбрасывали таймер застревания
+        local flatMoved = (curFlat - lastFlatPos).Magnitude
+        if flatMoved > 0.55 then
+            lastFlatPos = curFlat
+            lastProgressTime = now
+        elseif (now - lastProgressTime) >= Config.StuckThreshold then
             unstuckCount = unstuckCount + 1
             hum.Jump = true
-            local dir = targetPos - root.Position
-            local flat = Vector3.new(dir.X, 0, dir.Z)
+            local flat = Vector3.new(targetPos.X - root.Position.X, 0, targetPos.Z - root.Position.Z)
             if flat.Magnitude > 0.1 then
+                local candidate
                 if unstuckCount == 3 then
-                    -- На 3-й попытке делаем короткий шаг назад
-                    hum:MoveTo(root.Position - flat.Unit * 5.0)
-                    task.wait(0.28)
+                    candidate = root.Position - flat.Unit * 5.0
                 else
                     local side = (unstuckCount % 2 == 0) and Vector3.new(-flat.Z, 0, flat.X).Unit or Vector3.new(flat.Z, 0, -flat.X).Unit
-                    hum:MoveTo(root.Position + side * 4.5)
-                    task.wait(0.24)
+                    candidate = root.Position + side * 4.5
                 end
+                if not Movement.HasGroundAt(candidate) then
+                    local alt = root.Position + (root.Position - candidate)
+                    candidate = Movement.HasGroundAt(alt) and alt or root.Position
+                end
+                hum:MoveTo(candidate)
+                task.wait(unstuckCount == 3 and 0.28 or 0.24)
             end
             hum:MoveTo(targetPos)
+            lastMoveIssueTime = os.clock()
             lastProgressTime = os.clock()
             if unstuckCount >= 4 then
                 return false
@@ -429,6 +475,7 @@ function Movement.PathfindTo(targetPos, abortCheck, stopDist, maxRetries)
 
             if blockedConn then blockedConn:Disconnect() end
         end
+        pcall(function() path:Destroy() end)
 
         if IsAlive() and (State.RootPart.Position - targetPos).Magnitude <= stopDist + 2.5 then
             return true
@@ -496,7 +543,7 @@ end
 
 function WorldQuery.GetHiveStandPosition(hive)
     if not hive then return nil end
-    local spawnPos = hive:FindFirstChild("SpawnPos") or hive:FindFirstChild("Pad") or hive.PrimaryPart or hive:FindFirstChildWhichIsA("BasePart")
+    local spawnPos = hive:FindFirstChild("SpawnPos") or hive:FindFirstChild("Platform") or hive:FindFirstChild("Pad") or hive.PrimaryPart or hive:FindFirstChildWhichIsA("BasePart")
     if spawnPos and spawnPos:IsA("BasePart") then
         return Movement.GetGroundPointNear(spawnPos.Position, 3)
     elseif spawnPos and spawnPos:IsA("CFrameValue") then
@@ -505,7 +552,7 @@ function WorldQuery.GetHiveStandPosition(hive)
     return nil
 end
 
--- Умный поиск токенов с фильтрацией по высоте, полу, игнору и приоритету редких токенов
+-- Умный поиск токенов: прямоугольные границы поля, высота, пол (Raycast), игнор и приоритет редких
 function WorldQuery.GetBestToken(fieldPart, maxRadius)
     local folder = GetFolder(Workspace, GamePaths.CollectiblesFolder)
     if not folder or not IsAlive() or not fieldPart then return nil end
@@ -519,31 +566,55 @@ function WorldQuery.GetBestToken(fieldPart, maxRadius)
 
     local playerPos = State.RootPart.Position
     local fieldCenter = fieldPart.Position
-    local bestToken, bestScore = nil, math.huge
+    local halfX = (fieldPart.Size.X * 0.5) + 4.0
+    local halfZ = (fieldPart.Size.Z * 0.5) + 4.0
+    local useBox = fieldPart.Size.X > 16 and fieldPart.Size.Z > 16
+    local candidates = {}
 
     for _, token in ipairs(folder:GetChildren()) do
         if token:IsA("BasePart") and token.Transparency < 0.85 and not State.IgnoredTokens[token] then
             local tokPos = token.Position
             local heightDiff = math.abs(tokPos.Y - playerPos.Y)
-            if heightDiff <= 10 and (tokPos - fieldCenter).Magnitude <= maxRadius then
-                local dist = (tokPos - playerPos).Magnitude
-                local score = dist
-                -- Приоритет цветных / способность-токенов
-                if Config.PrioritizeRare and token.Color ~= Color3.fromRGB(255, 255, 255) then
-                    score = score * 0.65
+            if heightDiff <= 10 then
+                local inBounds
+                if useBox then
+                    inBounds = math.abs(tokPos.X - fieldCenter.X) <= halfX
+                        and math.abs(tokPos.Z - fieldCenter.Z) <= halfZ
+                        and (tokPos - playerPos).Magnitude <= maxRadius
+                else
+                    inBounds = (tokPos - fieldCenter).Magnitude <= maxRadius
                 end
-                -- Штраф за почти исчезнувшие токены
-                if token.Transparency > 0.45 then
-                    score = score * 1.4
-                end
-                if score < bestScore then
-                    bestScore = score
-                    bestToken = token
+                if inBounds then
+                    local dist = (tokPos - playerPos).Magnitude
+                    local score = dist
+                    -- Приоритет цветных / способность-токенов (и токенов с текстурой BackDecal/FrontDecal)
+                    if Config.PrioritizeRare then
+                        local hasSpecialColor = token.Color ~= Color3.fromRGB(255, 255, 255)
+                        if hasSpecialColor then
+                            score = score * 0.65
+                        end
+                    end
+                    -- Штраф за почти исчезнувшие токены
+                    if token.Transparency > 0.45 then
+                        score = score * 1.4
+                    end
+                    table.insert(candidates, { token = token, score = score, pos = tokPos })
                 end
             end
         end
     end
-    return bestToken
+
+    table.sort(candidates, function(a, b) return a.score < b.score end)
+    -- Проверяем пол через Raycast только для топ-5 кандидатов, чтобы не нагружать кадры
+    for i = 1, math.min(5, #candidates) do
+        local c = candidates[i]
+        if Movement.HasGroundAt(c.pos) then
+            return c.token
+        else
+            State.IgnoredTokens[c.token] = now + 2.5
+        end
+    end
+    return nil
 end
 
 function WorldQuery.GetMobEscapeVector(safeDist)
@@ -584,6 +655,7 @@ end
 
 function Actions.TryPlaceSprinkler(fieldPos)
     if not Config.AutoSprinkler or not IsAlive() then return end
+    if State.Humanoid.FloorMaterial == Enum.Material.Air then return end
     local now = os.clock()
     local movedFar = (not State.LastSprinklerPos) or ((State.LastSprinklerPos - fieldPos).Magnitude > 30)
     if movedFar or (now - State.LastSprinklerTick) >= Config.SprinklerCooldown then
@@ -604,7 +676,7 @@ function Actions.TriggerConvert()
     local remote = GetRemote(GamePaths.MakeHoneyRemote)
     if remote and remote:IsA("RemoteEvent") then
         pcall(function() remote:FireServer("ToggleHoneyMaking") end)
-    else
+    elseif VirtualInputManager then
         pcall(function()
             VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.E, false, game)
             task.wait(0.08)
@@ -757,6 +829,10 @@ local function SaveConfig()
             AutoReconnect      = Config.AutoReconnect,
             WebhookEnabled     = Config.WebhookEnabled,
             WebhookUrl         = Config.WebhookUrl,
+            AutoQuests         = Config.AutoQuests,
+            AutoClaimQuests    = Config.AutoClaimQuests,
+            AutoBosses         = Config.AutoBosses,
+            BossList           = Config.BossList,
             BuyList            = Config.BuyList,
         }
         writefile(CONFIG_FILE, HttpService:JSONEncode(data))
@@ -786,6 +862,12 @@ local function LoadConfig()
                     Config.ConsumablesList[item] = flag
                 end
             end
+        elseif k == "BossList" and type(v) == "table" then
+            for item, flag in pairs(v) do
+                if Config.BossList[item] ~= nil and type(flag) == "boolean" then
+                    Config.BossList[item] = flag
+                end
+            end
         elseif Config[k] ~= nil and type(Config[k]) == type(v) then
             Config[k] = v
         end
@@ -804,6 +886,8 @@ local function RunDiagnostics()
         { "Workspace." .. GamePaths.HiveFolder,         GetFolder(Workspace, GamePaths.HiveFolder) ~= nil },
         { "Workspace." .. GamePaths.MonstersFolder,     GetFolder(Workspace, GamePaths.MonstersFolder) ~= nil },
         { "Workspace." .. GamePaths.SproutsFolder,      GetFolder(Workspace, GamePaths.SproutsFolder) ~= nil },
+        { "Workspace." .. GamePaths.NPCsFolder,         GetFolder(Workspace, GamePaths.NPCsFolder) ~= nil },
+        { "Workspace." .. GamePaths.ToysFolder,         GetFolder(Workspace, GamePaths.ToysFolder) ~= nil },
         { "CoreStats",                                  LocalPlayer:FindFirstChild(GamePaths.CoreStatsFolder) ~= nil },
         { "Remote:" .. GamePaths.ToolCollectRemote,     GetRemote(GamePaths.ToolCollectRemote) ~= nil },
         { "Remote:" .. GamePaths.MakeHoneyRemote,       GetRemote(GamePaths.MakeHoneyRemote) ~= nil },
@@ -901,6 +985,470 @@ TrackConnection(LocalPlayer.Idled:Connect(function()
 end))
 
 --// =========================================================================
+--// СИСТЕМА АВТО-КВЕСТОВ (ЧТЕНИЕ UI + ПАРСИНГ + РЕАЛЬНОЕ ВЫПОЛНЕНИЕ)
+--// =========================================================================
+local QuestSystem = {}
+
+local KnownQuestNPCs = {
+    "Black Bear", "Mother Bear", "Brown Bear", "Panda Bear",
+    "Science Bear", "Polar Bear", "Onett", "Spirit Bear",
+    "Bucko Bee", "Riley Bee", "Dapper Bear", "Bee Bear",
+    "Sun Bear", "Gummy Bear", "Robo Bear",
+}
+
+local KnownMobTargets = {
+    { match = "ladybug",        monster = "Ladybug",        fields = { "Mushroom Field", "Strawberry Field", "Clover Field" } },
+    { match = "rhino beetle",   monster = "Rhino Beetle",   fields = { "Blue Flower Field", "Bamboo Field", "Clover Field", "Pineapple Patch" } },
+    { match = "spider",         monster = "Spider",         fields = { "Spider Field" } },
+    { match = "mantis",         monster = "Mantis",         fields = { "Pine Tree Forest", "Pineapple Patch" } },
+    { match = "scorpion",       monster = "Scorpion",       fields = { "Rose Field" } },
+    { match = "werewolf",       monster = "Werewolf",       fields = { "Cactus Field", "Pumpkin Patch", "Pine Tree Forest" } },
+    { match = "king beetle",    monster = "King Beetle",    fields = {} },
+    { match = "tunnel bear",    monster = "Tunnel Bear",    fields = {} },
+    { match = "mondo chick",    monster = "Mondo Chick",    fields = { "Mountain Top Field" } },
+    { match = "coconut crab",   monster = "Coconut Crab",   fields = { "Coconut Field" } },
+    { match = "stump snail",    monster = "Stump Snail",    fields = { "Stump Field" } },
+    { match = "vicious",        monster = "Vicious Bee",    fields = {} },
+    { match = "commando",       monster = "Commando Chick", fields = {} },
+    { match = "aphid",          monster = "Aphid",          fields = {} },
+}
+
+local ColorFieldsMap = {
+    red   = { "Mushroom Field", "Strawberry Field", "Rose Field", "Pepper Patch" },
+    blue  = { "Blue Flower Field", "Bamboo Field", "Pine Tree Forest", "Stump Field" },
+    white = { "Dandelion Field", "Spider Field", "Pineapple Patch", "Coconut Field" },
+}
+
+local function CleanNumberStr(s)
+    if not s then return nil end
+    local stripped = string.gsub(s, "[,%s]", "")
+    return tonumber(stripped)
+end
+
+local function ParseProgressFromText(text)
+    if not text then return nil, nil end
+    local a, b = string.match(text, "([%d,]+)%s*/%s*([%d,]+)")
+    if a and b then
+        return CleanNumberStr(a), CleanNumberStr(b)
+    end
+    return nil, nil
+end
+
+local function MatchNPCName(text)
+    if not text then return nil end
+    local low = string.lower(text)
+    for _, npc in ipairs(KnownQuestNPCs) do
+        if string.find(low, string.lower(npc), 1, true) then
+            return npc
+        end
+    end
+    return nil
+end
+
+local function MatchFieldNameInText(text)
+    if not text then return nil end
+    local low = string.lower(text)
+    local allFields = WorldQuery.GetAllFieldNames()
+    -- Сначала проверяем полное название (более длинные имеют приоритет)
+    table.sort(allFields, function(a, b) return #a > #b end)
+    for _, field in ipairs(allFields) do
+        local fLow = string.lower(field)
+        if string.find(low, fLow, 1, true) then
+            return field
+        end
+        local short = string.gsub(fLow, "%s+field$", "")
+        if #short >= 4 and string.find(low, short, 1, true) then
+            return field
+        end
+    end
+    return nil
+end
+
+local function MatchMobTargetInText(text)
+    if not text then return nil end
+    local low = string.lower(text)
+    if not (string.find(low, "defeat", 1, true) or string.find(low, "kill", 1, true) or string.find(low, "battle", 1, true) or string.find(low, "побед", 1, true)) then
+        return nil
+    end
+    for _, info in ipairs(KnownMobTargets) do
+        if string.find(low, info.match, 1, true) then
+            return info
+        end
+    end
+    return nil
+end
+
+local function PickColorField(colorKey)
+    local list = ColorFieldsMap[colorKey]
+    if not list then return Config.SelectedField end
+    for _, f in ipairs(list) do
+        if f == Config.SelectedField then return f end
+    end
+    for _, f in ipairs(list) do
+        if WorldQuery.GetFieldPart(f) then return f end
+    end
+    return list[1]
+end
+
+local function FindQuestsContainer()
+    local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+    if not pg then return nil end
+    local screenGui = pg:FindFirstChild("ScreenGui")
+    if screenGui then
+        local menus = screenGui:FindFirstChild("Menus")
+        local children = menus and menus:FindFirstChild("Children")
+        local quests = children and children:FindFirstChild("Quests")
+        if quests then return quests end
+    end
+    -- Резервный поиск по PlayerGui, если иерархия изменится
+    for _, desc in ipairs(pg:GetDescendants()) do
+        if desc.Name == "Quests" and (desc:IsA("Frame") or desc:IsA("ScrollingFrame")) then
+            return desc
+        end
+    end
+    return nil
+end
+
+function QuestSystem.ClassifyObjective(text, cur, target)
+    local low = string.lower(text or "")
+    local done = (target and target > 0 and cur and cur >= target) or string.find(low, "complete", 1, true) ~= nil
+
+    local obj = {
+        raw = text or "",
+        cur = cur,
+        target = target,
+        done = done,
+        kind = "pollen",
+        field = nil,
+        mobInfo = nil,
+        useGoo = false,
+    }
+    if done then return obj end
+
+    local mobInfo = MatchMobTargetInText(low)
+    if mobInfo then
+        obj.kind = "mob"
+        obj.mobInfo = mobInfo
+        return obj
+    end
+
+    if string.find(low, "convert", 1, true) and string.find(low, "pollen", 1, true) then
+        obj.kind = "convert"
+        return obj
+    end
+
+    if string.find(low, "goo", 1, true) then
+        obj.useGoo = true
+    end
+
+    local field = MatchFieldNameInText(low)
+    if field then
+        obj.kind = "field"
+        obj.field = field
+        return obj
+    end
+
+    if string.find(low, "token", 1, true) then
+        obj.kind = "token"
+        return obj
+    end
+
+    if string.find(low, "red pollen", 1, true) then
+        obj.kind = "field"
+        obj.field = PickColorField("red")
+        return obj
+    elseif string.find(low, "blue pollen", 1, true) then
+        obj.kind = "field"
+        obj.field = PickColorField("blue")
+        return obj
+    elseif string.find(low, "white pollen", 1, true) then
+        obj.kind = "field"
+        obj.field = PickColorField("white")
+        return obj
+    end
+
+    obj.kind = "pollen"
+    obj.field = Config.SelectedField
+    return obj
+end
+
+-- Чтение активных квестов из PlayerGui (ScreenGui.Menus.Children.Quests)
+function QuestSystem.ScanActiveQuests()
+    local container = FindQuestsContainer()
+    if not container then
+        State.ActiveQuests = {}
+        State.QuestSummaryText = "Панель Quests не найдена (открой квесты / проверь F9)"
+        return {}
+    end
+
+    local quests = {}
+    local content = container:FindFirstChild("Content") or container
+    local holder = content:FindFirstChildWhichIsA("ScrollingFrame") or content
+
+    for _, box in ipairs(holder:GetChildren()) do
+        if box:IsA("Frame") or box:IsA("GuiObject") then
+            local labels = {}
+            for _, d in ipairs(box:GetDescendants()) do
+                if d:IsA("TextLabel") and d.Visible and d.Text and d.Text ~= "" then
+                    table.insert(labels, d.Text)
+                end
+            end
+            if #labels > 0 then
+                local title = labels[1]
+                local npcName = nil
+                local tasks = {}
+                local allDone = true
+                local hasTask = false
+
+                for _, txt in ipairs(labels) do
+                    if not npcName then npcName = MatchNPCName(txt) end
+                    local low = string.lower(txt)
+                    local isTaskLine = (string.find(txt, "/", 1, true) ~= nil)
+                        or string.find(low, "collect ", 1, true)
+                        or string.find(low, "defeat ", 1, true)
+                        or string.find(low, "convert ", 1, true)
+                        or string.find(low, "use ", 1, true)
+                        or string.find(low, "complete", 1, true)
+                    if isTaskLine then
+                        hasTask = true
+                        local cur, tgt = ParseProgressFromText(txt)
+                        local obj = QuestSystem.ClassifyObjective(txt, cur, tgt)
+                        if not obj.done then allDone = false end
+                        table.insert(tasks, obj)
+                    end
+                end
+
+                if hasTask then
+                    table.insert(quests, {
+                        title = title,
+                        npc = npcName,
+                        tasks = tasks,
+                        complete = allDone,
+                    })
+                end
+            end
+        end
+    end
+
+    State.ActiveQuests = quests
+    if #quests == 0 then
+        State.QuestSummaryText = "Активных квестов не найдено"
+    else
+        local preview = {}
+        for i = 1, math.min(3, #quests) do
+            local q = quests[i]
+            local mark = q.complete and "[ГОТОВ]" or "[В РАБОТЕ]"
+            local detail = ""
+            for _, t in ipairs(q.tasks) do
+                if not t.done then
+                    if t.kind == "mob" and t.mobInfo then
+                        detail = " -> моб " .. t.mobInfo.monster
+                    elseif t.field then
+                        detail = " -> " .. t.field
+                    elseif t.kind == "convert" then
+                        detail = " -> конверт."
+                    end
+                    break
+                end
+            end
+            table.insert(preview, string.format("%s %s%s", mark, q.npc or q.title, detail))
+        end
+        State.QuestSummaryText = table.concat(preview, " | ")
+    end
+    return quests
+end
+
+function QuestSystem.FindNPCPosition(npcName)
+    if not npcName then return nil end
+    local lowTarget = string.lower(npcName)
+    local npcFolder = GetFolder(Workspace, GamePaths.NPCsFolder)
+    if npcFolder then
+        for _, child in ipairs(npcFolder:GetChildren()) do
+            if string.find(string.lower(child.Name), lowTarget, 1, true) then
+                local part = child:IsA("BasePart") and child or (child.PrimaryPart or child:FindFirstChildWhichIsA("BasePart"))
+                if part then return Movement.GetGroundPointNear(part.Position, 4) end
+            end
+        end
+    end
+    -- Резервный поиск по Workspace.NPCBees / прямой поиск модели
+    for _, child in ipairs(Workspace:GetChildren()) do
+        if child:IsA("Model") and string.find(string.lower(child.Name), lowTarget, 1, true) then
+            local part = child.PrimaryPart or child:FindFirstChildWhichIsA("BasePart")
+            if part then return Movement.GetGroundPointNear(part.Position, 4) end
+        end
+    end
+    return nil
+end
+
+function QuestSystem.InteractNPC(npcName)
+    local pos = QuestSystem.FindNPCPosition(npcName)
+    if not pos then return false end
+    State.Status = "Квест готов -> к " .. tostring(npcName)
+    local arrived = Movement.PathfindTo(pos, function() return (not Config.AutoFarm) or (not Config.AutoQuests) end, 9.0, 4)
+    if arrived and VirtualInputManager then
+        for _ = 1, 3 do
+            pcall(function()
+                VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.E, false, game)
+                task.wait(0.08)
+                VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.E, false, game)
+            end)
+            task.wait(0.45)
+        end
+        return true
+    end
+    return false
+end
+
+-- Возвращает приоритетное действие из активных квестов: claim | mob | field | convert | token | nil
+function QuestSystem.GetNextAction()
+    if not Config.AutoQuests then return nil end
+    local now = os.clock()
+    if (now - State.LastQuestScanTick) >= Config.QuestScanInterval then
+        State.LastQuestScanTick = now
+        QuestSystem.ScanActiveQuests()
+    end
+
+    -- 1. Сдаём только полностью выполненные квесты (с анти-спамом по NPC раз в 45 сек)
+    if Config.AutoClaimQuests then
+        for _, q in ipairs(State.ActiveQuests) do
+            if q.complete and q.npc then
+                local lastTry = State.LastNPCClaimTick[q.npc] or 0
+                if (now - lastTry) >= 45 then
+                    return { action = "claim", npc = q.npc, title = q.title }
+                end
+            end
+        end
+    end
+
+    -- 2. Ищем первую невыполненную задачу
+    for _, q in ipairs(State.ActiveQuests) do
+        if not q.complete then
+            for _, t in ipairs(q.tasks) do
+                if not t.done then
+                    if t.kind == "mob" and t.mobInfo then
+                        return { action = "mob", mobInfo = t.mobInfo, title = q.title, raw = t.raw }
+                    elseif t.kind == "convert" then
+                        return { action = "convert", title = q.title, raw = t.raw }
+                    elseif t.field then
+                        return { action = "field", field = t.field, useGoo = t.useGoo, title = q.title, raw = t.raw }
+                    elseif t.kind == "token" then
+                        return { action = "field", field = Config.SelectedField, useGoo = t.useGoo, title = q.title, raw = t.raw }
+                    end
+                end
+            end
+        end
+    end
+    return nil
+end
+
+--// =========================================================================
+--// СИСТЕМА ФАРМА БОССОВ И ЦЕЛЕВЫХ МОБОВ
+--// =========================================================================
+local BossSystem = {}
+
+function BossSystem.FindAliveMonster(matchName)
+    local folder = GetFolder(Workspace, GamePaths.MonstersFolder)
+    if not folder or not matchName then return nil end
+    local low = string.lower(matchName)
+    local best, bestRoot, bestDist = nil, nil, math.huge
+    for _, mob in ipairs(folder:GetChildren()) do
+        if string.find(string.lower(mob.Name), low, 1, true) then
+            local root = mob:FindFirstChild("HumanoidRootPart") or (mob:IsA("Model") and mob.PrimaryPart) or mob:FindFirstChildWhichIsA("BasePart")
+            if root and root.Parent then
+                local d = IsAlive() and (root.Position - State.RootPart.Position).Magnitude or 0
+                if d < bestDist then
+                    best, bestRoot, bestDist = mob, root, d
+                end
+            end
+        end
+    end
+    if not best then return nil end
+    return { model = best, root = bestRoot, name = best.Name, dist = bestDist }
+end
+
+function BossSystem.FindTargetBoss()
+    if not Config.AutoBosses then return nil end
+    local now = os.clock()
+    for bossName, enabled in pairs(Config.BossList) do
+        if enabled then
+            local cd = State.BossCooldowns[bossName] or 0
+            if now >= cd then
+                local found = BossSystem.FindAliveMonster(bossName)
+                if found then
+                    found.key = bossName
+                    return found
+                end
+            end
+        end
+    end
+    return nil
+end
+
+-- Бой с мобом/боссом по орбите без NoClip + сбор лута после смерти
+function BossSystem.EngageMonster(target, labelPrefix)
+    if not target or not target.model or not target.root or not IsAlive() then return false end
+    local orbitR = Config.BossOrbitRadius or 16
+    local prefix = labelPrefix or "Босс"
+    State.FightingMob = true
+    local fightStart = os.clock()
+    local maxFightTime = 90
+    local lastPos = target.root.Position
+
+    if (State.RootPart.Position - target.root.Position).Magnitude > (orbitR + 18) then
+        State.Status = string.format("%s: путь к %s", prefix, target.name)
+        Movement.PathfindTo(target.root.Position, function()
+            return (not Config.AutoFarm) or (not target.model.Parent)
+        end, orbitR + 6, 4)
+    end
+
+    while State.Running and Config.AutoFarm and IsAlive() and target.model.Parent and target.root.Parent do
+        if (os.clock() - fightStart) > maxFightTime then break end
+        if Config.LowHPRetreat and State.Humanoid.MaxHealth > 0 and (State.Humanoid.Health / State.Humanoid.MaxHealth) < Config.MinHealthPercent then
+            break
+        end
+        lastPos = target.root.Position
+        local ang = os.clock() * 2.4
+        local orbitPos = lastPos + Vector3.new(math.cos(ang) * orbitR, 0, math.sin(ang) * orbitR)
+        if not Movement.HasGroundAt(orbitPos) then
+            orbitPos = lastPos + Vector3.new(-math.cos(ang) * orbitR, 0, -math.sin(ang) * orbitR)
+        end
+        State.Status = string.format("%s: бой с %s", prefix, target.name)
+        if (State.RootPart.Position - lastPos).Magnitude < (orbitR * 0.65) then
+            State.Humanoid.Jump = true
+        end
+        Movement.MoveToPointDirect(orbitPos, 0.7, 3.0)
+        task.wait(0.05)
+    end
+
+    State.FightingMob = false
+
+    -- Если цель погибла, собираем выпавший лут
+    if not target.model.Parent then
+        if target.key then
+            State.BossCooldowns[target.key] = os.clock() + 30
+        end
+        local lootEnd = os.clock() + (Config.BossLootSeconds or 5.0)
+        local fakeField = { Position = lastPos, Size = Vector3.new(40, 4, 40) }
+        while State.Running and Config.AutoFarm and IsAlive() and os.clock() < lootEnd do
+            local token = WorldQuery.GetBestToken(fakeField, 42)
+            if token then
+                State.Status = string.format("%s: сбор лута (%s)", prefix, target.name)
+                local got = Movement.MoveToPointDirect(token.Position, 1.5, 3.0)
+                if got or not token.Parent then
+                    State.TokensCollected = State.TokensCollected + 1
+                else
+                    State.IgnoredTokens[token] = os.clock() + 3.0
+                end
+            else
+                task.wait(0.25)
+            end
+        end
+        return true
+    end
+    return false
+end
+
+--// =========================================================================
 --// МАРШРУТЫ АВТО-ФАРМА И ОСНОВНОЙ ЦИКЛ
 --// =========================================================================
 local function GetNextFarmPoint(fieldPart)
@@ -918,21 +1466,24 @@ local function GetNextFarmPoint(fieldPart)
             math.sin(State.SpiralAngle) * State.SpiralRadius
         )
     elseif Config.FarmPattern == "Сетка" then
-        local t = os.clock() * 0.85
-        offset = Vector3.new(math.sin(t) * halfX, 2.5, math.cos(t * 0.5) * halfZ)
+        local cols, rows = 4, 4
+        local idx = State.GridIndex % (cols * rows)
+        State.GridIndex = idx + 1
+        local r = math.floor(idx / cols)
+        local c = idx % cols
+        local xNorm = (c / (cols - 1)) * 2 - 1
+        local zNorm = (r / (rows - 1)) * 2 - 1
+        offset = Vector3.new(xNorm * halfX, 2.5, zNorm * halfZ)
     elseif Config.FarmPattern == "Змейка" then
-        local rows = 4
-        State.SnakeRow = State.SnakeRow + State.SnakeDir
-        if State.SnakeRow > 1 then
-            State.SnakeRow = 1
-            State.SnakeDir = -1
-        elseif State.SnakeRow < -1 then
-            State.SnakeRow = -1
-            State.SnakeDir = 1
-        end
-        local zStep = math.sin(os.clock() * 0.45) * halfZ
-        local xStep = (State.SnakeRow / (rows / 4)) * halfX
-        offset = Vector3.new(xStep, 2.5, zStep)
+        local cols, rows = 5, 4
+        local idx = State.GridIndex % (cols * rows)
+        State.GridIndex = idx + 1
+        local r = math.floor(idx / cols)
+        local c = idx % cols
+        if r % 2 == 1 then c = (cols - 1) - c end
+        local xNorm = (c / (cols - 1)) * 2 - 1
+        local zNorm = (r / (rows - 1)) * 2 - 1
+        offset = Vector3.new(xNorm * halfX, 2.5, zNorm * halfZ)
     else
         offset = Vector3.new(
             math.random(-math.floor(halfX), math.floor(halfX)),
@@ -945,7 +1496,7 @@ local function GetNextFarmPoint(fieldPart)
 end
 
 local function TryEvadeMobs()
-    if not Config.AvoidMonsters or not IsAlive() then return false end
+    if not Config.AvoidMonsters or State.FightingMob or not IsAlive() then return false end
     local escapeDir, count = WorldQuery.GetMobEscapeVector(Config.MobSafeDistance)
     if not escapeDir then return false end
 
@@ -1062,6 +1613,7 @@ task.spawn(function()
                             local curP, curCap = GetPollenAndCapacity()
                             if curP <= 5 or (curP / curCap) < 0.02 then
                                 State.Conversions = State.Conversions + 1
+                                State.LastSprinklerPos = nil
                                 break
                             end
                             if (os.clock() - convStart) > 100 then break end
@@ -1082,7 +1634,68 @@ task.spawn(function()
                     task.wait(1.0)
                 end
             else
-                -- Охота на ростки (Auto Sprouts)
+                -- 1) Фарм боссов (Auto Bosses)
+                local bossTarget = Config.AutoBosses and BossSystem.FindTargetBoss() or nil
+                if bossTarget then
+                    State.BossStatus = "Бой: " .. bossTarget.name
+                    BossSystem.EngageMonster(bossTarget, "Босс")
+                    State.BossStatus = "Ожидание"
+                    task.wait(0.05)
+                    continue
+                end
+
+                -- 2) Авто-квесты (чтение задач из UI и реальное выполнение)
+                local questAction = Config.AutoQuests and QuestSystem.GetNextAction() or nil
+                local activeFieldName = Config.SelectedField
+                local questHandled = false
+                if questAction then
+                    if questAction.action == "claim" then
+                        State.QuestStatus = "Сдаю: " .. tostring(questAction.npc)
+                        local claimed = QuestSystem.InteractNPC(questAction.npc)
+                        State.LastNPCClaimTick[questAction.npc] = os.clock()
+                        if claimed then State.LastQuestScanTick = 0 end
+                        questHandled = true
+                    elseif questAction.action == "convert" then
+                        State.QuestStatus = "Конвертация для квеста"
+                        local hive = WorldQuery.FindOwnedHive()
+                        local hivePos = WorldQuery.GetHiveStandPosition(hive)
+                        if hivePos and Movement.PathfindTo(hivePos, function() return (not Config.AutoFarm) or (not Config.AutoQuests) end, 8.5, 4) then
+                            Actions.TriggerConvert()
+                            task.wait(3.0)
+                        end
+                        questHandled = true
+                    elseif questAction.action == "mob" and questAction.mobInfo then
+                        local mobTarget = BossSystem.FindAliveMonster(questAction.mobInfo.monster)
+                        if mobTarget then
+                            State.QuestStatus = "Моб: " .. questAction.mobInfo.monster
+                            BossSystem.EngageMonster(mobTarget, "Квест")
+                            questHandled = true
+                        elseif questAction.mobInfo.fields and #questAction.mobInfo.fields > 0 then
+                            -- Идём на поле, где спавнится нужный моб
+                            activeFieldName = questAction.mobInfo.fields[1]
+                            State.QuestStatus = "Жду моба на " .. activeFieldName
+                        end
+                    elseif questAction.action == "field" and questAction.field then
+                        activeFieldName = questAction.field
+                        State.QuestStatus = "Фарм для квеста: " .. activeFieldName
+                        if questAction.useGoo and (os.clock() - State.LastConsumableTick) >= 20 then
+                            local r = GetRemote(GamePaths.UseItemRemote)
+                            if r and r:IsA("RemoteEvent") then
+                                pcall(function() r:FireServer({ Name = "Gumdrops" }) end)
+                                State.LastConsumableTick = os.clock()
+                            end
+                        end
+                    end
+                elseif Config.AutoQuests then
+                    State.QuestStatus = "Нет активных задач"
+                end
+
+                if questHandled then
+                    task.wait(0.05)
+                    continue
+                end
+
+                -- 3) Охота на ростки (Auto Sprouts)
                 local sprout = Config.AutoSprouts and WorldQuery.FindNearestSprout() or nil
                 if sprout then
                     local sPos = Movement.GetGroundPointNear(sprout.pos, 4)
@@ -1117,14 +1730,14 @@ task.spawn(function()
                         end
                     end
                 else
-                    -- Фарм выбранного поля
-                    local fieldPart = WorldQuery.GetFieldPart(Config.SelectedField)
+                    -- Фарм выбранного поля (или поля из активного квеста)
+                    local fieldPart = WorldQuery.GetFieldPart(activeFieldName)
                     if fieldPart then
                         local fieldPos = fieldPart.Position + Vector3.new(0, 2.5, 0)
                         local maxHalf = math.max(fieldPart.Size.X, fieldPart.Size.Z) * 0.62
 
                         if (State.RootPart.Position - fieldPos).Magnitude > maxHalf then
-                            State.Status = "Путь к полю: " .. Config.SelectedField
+                            State.Status = "Путь к полю: " .. activeFieldName
                             local arrived = Movement.PathfindTo(fieldPos, function() return not Config.AutoFarm end, 10, 4)
                             if arrived then
                                 Actions.TryPlaceSprinkler(fieldPart.Position)
@@ -1152,12 +1765,12 @@ task.spawn(function()
                             end
 
                             if not movedToToken then
-                                State.Status = "Фарм: " .. Config.SelectedField .. " (" .. Config.FarmPattern .. ")"
+                                State.Status = "Фарм: " .. activeFieldName .. " (" .. Config.FarmPattern .. ")"
                                 Movement.MoveToPointDirect(GetNextFarmPoint(fieldPart), 2.0, 3.2)
                             end
                         end
                     else
-                        State.Status = "Поле не найдено: " .. tostring(Config.SelectedField)
+                        State.Status = "Поле не найдено: " .. tostring(activeFieldName)
                         task.wait(1.0)
                     end
                 end
@@ -1585,7 +2198,7 @@ local function CreateUI()
     end
 
     --// Вкладка 1: Фарм (Улучшенный)
-    local farmPage = CreateTab("Фарм", 160)
+    local farmPage = CreateTab("Фарм", 110)
     AddSectionLabel(farmPage, "Основные настройки авто-фарма (Без NoClip)")
     AddToggle(farmPage, "Авто-фарм", Config, "AutoFarm")
     AddToggle(farmPage, "Охота на ростки (Auto Sprouts)", Config, "AutoSprouts")
@@ -1609,8 +2222,40 @@ local function CreateUI()
     local statsHeader = AddSectionLabel(farmPage, "Статистика сессии")
     local statsLbl = AddSectionLabel(farmPage, "Мёд: +0 (0/мин) | Токены: 0 | Конверт.: 0", Theme.Muted)
 
-    --// Вкладка 2: Магазин
-    local shopPage = CreateTab("Магазин", 160)
+    --// Вкладка 2: Квесты и Боссы
+    local qbPage = CreateTab("Квесты/Боссы", 138)
+    AddSectionLabel(qbPage, "Авто-квесты (чтение задач из UI)")
+    AddToggle(qbPage, "Включить авто-квесты", Config, "AutoQuests")
+    AddToggle(qbPage, "Сдавать только готовые квесты", Config, "AutoClaimQuests")
+    local questStatusLbl = AddSectionLabel(qbPage, "Квесты: " .. State.QuestSummaryText, Theme.Muted)
+
+    AddSectionLabel(qbPage, "Фарм боссов (без NoClip)")
+    AddToggle(qbPage, "Включить фарм боссов", Config, "AutoBosses")
+    AddSlider(qbPage, "Радиус орбиты у босса", 10, 28, Config, "BossOrbitRadius", " ст.")
+    local bossListOrder = {
+        "Mondo Chick", "King Beetle", "Tunnel Bear",
+        "Coconut Crab", "Vicious Bee", "Commando Chick",
+    }
+    for _, bName in ipairs(bossListOrder) do
+        AddToggle(qbPage, bName, Config.BossList, bName)
+    end
+    local bossStatusLbl = AddSectionLabel(qbPage, "Боссы: " .. State.BossStatus, Theme.Muted)
+    local scanBtn = Instance.new("TextButton")
+    scanBtn.Size = UDim2.new(1, -4, 0, 30)
+    scanBtn.BackgroundColor3 = Theme.Accent
+    scanBtn.Text = "Перечитать квесты из UI"
+    scanBtn.TextColor3 = Color3.fromRGB(20, 20, 20)
+    scanBtn.Font = Enum.Font.GothamBold
+    scanBtn.TextSize = 12
+    scanBtn.Parent = qbPage
+    Instance.new("UICorner", scanBtn).CornerRadius = UDim.new(0, 6)
+    scanBtn.MouseButton1Click:Connect(function()
+        QuestSystem.ScanActiveQuests()
+        questStatusLbl.Text = "Квесты: " .. State.QuestSummaryText
+    end)
+
+    --// Вкладка 3: Магазин
+    local shopPage = CreateTab("Магазин", 110)
     AddSectionLabel(shopPage, "Авто-покупка предметов и улучшений")
     AddToggle(shopPage, "Включить авто-покупку", Config, "AutoBuyEnabled")
     local buyOrder = {
@@ -1646,8 +2291,8 @@ local function CreateUI()
         return btn
     end
 
-    --// Вкладка 3: Движение и др.
-    local miscPage = CreateTab("Движение и др.", 180)
+    --// Вкладка 4: Движение
+    local miscPage = CreateTab("Движение", 138)
     AddSectionLabel(miscPage, "Защита от мобов и движение (Без NoClip)")
     AddToggle(miscPage, "Убегать от мобов", Config, "AvoidMonsters")
     AddSlider(miscPage, "Дистанция от мобов", 12, 45, Config, "MobSafeDistance", " ст.")
@@ -1707,6 +2352,8 @@ local function CreateUI()
                 "Мёд: +%s (%s/мин) | Токены: %d | Конверт.: %d",
                 FormatNumber(gained), FormatNumber(hpm), State.TokensCollected, State.Conversions
             )
+            questStatusLbl.Text = "Квесты: " .. State.QuestSummaryText
+            bossStatusLbl.Text = "Боссы: " .. State.BossStatus
             task.wait(0.35)
         end
     end)
@@ -1729,6 +2376,8 @@ local function Cleanup()
     pcall(SaveConfig)
     State.Running = false
     Config.AutoFarm = false
+    Config.AutoQuests = false
+    Config.AutoBosses = false
     Config.AutoBuyEnabled = false
     for _, conn in ipairs(State.Connections) do
         pcall(function() conn:Disconnect() end)
