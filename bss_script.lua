@@ -226,7 +226,9 @@ local State = {
     LastShopTick      = 0,
     LastSprinklerTick = 0,
     LastGliderTick    = 0,
-    LastGumdropsTick  = 0,
+    LastGumdropsTick    = 0,
+    LastSproutPos       = nil,
+    LastSproutLootUntil = 0,
     LastSprinklerPos  = nil,
     LastFieldName     = nil,
     IgnoredTokens     = {},
@@ -2310,8 +2312,9 @@ task.spawn(function()
 
             local pollen, cap = GetPollenAndCapacity()
 
-            -- Авто-конвертация у улья с защитой от зависания
-            if Config.AutoConvert and (pollen / cap) >= Config.ConvertThreshold then
+            local sweepingSproutLoot = State.LastSproutPos ~= nil and os.clock() < State.LastSproutLootUntil
+            -- Авто-конвертация у улья (не уходим посреди лут-дождя от ростка!)
+            if Config.AutoConvert and (not sweepingSproutLoot) and (pollen / cap) >= Config.ConvertThreshold then
                 State.Status = "Путь к улью (конвертация)"
                 local hive = WorldQuery.FindOwnedHive()
                 local hivePos = WorldQuery.GetHiveStandPosition(hive)
@@ -2477,44 +2480,73 @@ task.spawn(function()
                     continue
                 end
 
-                -- 3) Охота на ростки (Auto Sprouts) — не перебивает активную задачу квеста
+                -- 3) Охота на ростки (Auto Sprouts) + удержание позиции после взрыва ростка (пока есть токены!)
                 local sprout = (Config.AutoSprouts and (not questAction)) and WorldQuery.FindNearestSprout() or nil
+                local lootCenterPos = nil
+                local isPostPopLoot = false
                 if sprout then
-                    local sPos = Movement.GetGroundPointNear(sprout.pos, 4)
-                    if (State.RootPart.Position - sPos).Magnitude > 22 then
-                        State.Status = "Иду к ростку (Sprout)"
-                        Movement.PathfindTo(sPos, function() return (not IsAnyModeActive()) or (not Config.AutoSprouts) end, 10, 4)
+                    State.LastSproutPos = Movement.GetGroundPointNear(sprout.pos, 4)
+                    State.LastSproutLootUntil = os.clock() + 12.0
+                    lootCenterPos = State.LastSproutPos
+                elseif Config.AutoSprouts and State.LastSproutPos and os.clock() < State.LastSproutLootUntil then
+                    lootCenterPos = State.LastSproutPos
+                    isPostPopLoot = true
+                else
+                    State.LastSproutPos = nil
+                end
+
+                if lootCenterPos then
+                    if (State.RootPart.Position - lootCenterPos).Magnitude > 24 then
+                        State.Status = isPostPopLoot and "Лут ростка: возврат" or "Иду к ростку (Sprout)"
+                        Movement.PathfindTo(lootCenterPos, function() return (not IsAnyModeActive()) or (not Config.AutoSprouts) end, 10, 4)
                     else
-                        Actions.TryPlaceSprinkler(sPos)
-                        Actions.TryUseGumdrops()
-                        if Config.AutoConsumables and (os.clock() - State.LastConsumableTick) >= Config.ConsumableInterval then
-                            State.LastConsumableTick = os.clock()
-                            Actions.UseFieldConsumables(pollen / cap)
-                        end
-                        local movedToToken = false
-                        if Config.CollectTokens then
-                            local token = WorldQuery.GetBestToken(sprout.part, 45)
-                            if token then
-                                State.Status = "Росток: сбор лута"
-                                local got = Movement.MoveToPointDirect(
-                                    token.Position,
-                                    Config.FastTokenCollect and 1.15 or 1.8,
-                                    Config.FastTokenCollect and 4.2 or 3.0,
-                                    function() return (not token) or (not token.Parent) or token.Transparency >= 0.85 end,
-                                    Config.FastTokenCollect and 0.02 or 0.06
-                                )
-                                if got or not token.Parent then
-                                    State.TokensCollected = State.TokensCollected + 1
-                                else
-                                    State.IgnoredTokens[token] = os.clock() + 3.0
-                                end
-                                movedToToken = true
+                        if not isPostPopLoot then
+                            Actions.TryPlaceSprinkler(lootCenterPos)
+                            Actions.TryUseGumdrops()
+                            if Config.AutoConsumables and (os.clock() - State.LastConsumableTick) >= Config.ConsumableInterval then
+                                State.LastConsumableTick = os.clock()
+                                Actions.UseFieldConsumables(pollen / cap)
                             end
                         end
-                        if not movedToToken then
+
+                        local fakeSproutArea = { Position = lootCenterPos, Size = Vector3.new(90, 4, 90) }
+                        local gotAnyToken = false
+                        if Config.CollectTokens then
+                            -- Непрерывная цепочка лута без пауз (до 24 токенов / 4.0с за заход)
+                            local chainStart = os.clock()
+                            for _ = 1, 24 do
+                                if not (State.Running and IsAnyModeActive() and Config.AutoSprouts and IsAlive()) then break end
+                                if (os.clock() - chainStart) > 4.0 then break end
+                                Actions.TryUseGumdrops()
+                                local token = WorldQuery.GetBestToken(fakeSproutArea, 55)
+                                if not token then break end
+                                gotAnyToken = true
+                                -- Продлеваем таймер лута, пока вокруг всё ещё сыпятся токены!
+                                State.LastSproutLootUntil = os.clock() + 8.0
+                                State.Status = isPostPopLoot and "Росток: добор лута" or "Росток: сбор лута"
+                                local got = Movement.MoveToPointDirect(
+                                    token.Position,
+                                    Config.FastTokenCollect and 0.95 or 1.6,
+                                    Config.FastTokenCollect and 2.6 or 3.0,
+                                    function() return (not token) or (not token.Parent) or token.Transparency >= 0.85 end,
+                                    Config.FastTokenCollect and 0.015 or 0.05
+                                )
+                                State.IgnoredTokens[token] = os.clock() + (got and 1.3 or 2.5)
+                                if got or not token.Parent then
+                                    State.TokensCollected = State.TokensCollected + 1
+                                end
+                                -- Без task.wait(): сразу бежим к следующему токену
+                            end
+                        end
+
+                        if isPostPopLoot and (not gotAnyToken) then
+                            -- Все токены вокруг лопнувшего ростка собраны — можно идти дальше
+                            State.LastSproutPos = nil
+                            State.LastSproutLootUntil = 0
+                        elseif (not gotAnyToken) and (not isPostPopLoot) then
                             State.Status = "Росток: фарм"
                             local ang = os.clock() * 2.1
-                            local orbit = sPos + Vector3.new(math.cos(ang) * 8, 0, math.sin(ang) * 8)
+                            local orbit = lootCenterPos + Vector3.new(math.cos(ang) * 8, 0, math.sin(ang) * 8)
                             Movement.MoveToPointDirect(orbit, 1.4, 3.0)
                         end
                     end
