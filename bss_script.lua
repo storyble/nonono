@@ -233,6 +233,7 @@ local State = {
     LastNPCClaimTick  = {},
     LastNPCTakeTick   = {},
     LastQuestLogText  = "",
+    LastCompletedNPC  = nil,
     -- Статистика
     SessionStart      = os.clock(),
     StartHoney        = nil,
@@ -1219,6 +1220,16 @@ function QuestSystem.ClassifyObjective(text, cur, target, contextText)
         return obj
     end
 
+    -- Задачи "покормить / дать пчёлам" (treats/fruits) помечаем отдельно, чтобы не уходить на случайное поле
+    if string.find(low, "feed ", 1, true)
+        or string.find(low, "покорм", 1, true)
+        or string.find(low, "накорм", 1, true)
+        or string.find(low, "дать пч", 1, true)
+        or string.find(low, "дайте пч", 1, true) then
+        obj.kind = "feed"
+        return obj
+    end
+
     if string.find(combined, "goo", 1, true) then
         obj.useGoo = true
     end
@@ -1383,6 +1394,8 @@ function QuestSystem.ScanActiveQuests()
                         detail = " -> " .. t.field .. prog
                     elseif t.kind == "convert" then
                         detail = " -> конверт." .. prog
+                    elseif t.kind == "feed" then
+                        detail = " -> [кормёжка пчёл — вручную]" .. prog
                     else
                         detail = " -> [любое поле] " .. tostring(t.raw)
                     end
@@ -1604,20 +1617,30 @@ function QuestSystem.GetNextAction()
         end
     end
 
-    -- 2. Ищем первую невыполненную задачу
+    -- 2. Ищем невыполненную задачу по кругу медведей (сначала другой медведь, отличный от LastCompletedNPC)
+    local ordered = {}
     for _, q in ipairs(State.ActiveQuests) do
-        if not q.complete then
-            for _, t in ipairs(q.tasks) do
-                if not t.done then
-                    if t.kind == "mob" and t.mobInfo then
-                        return { action = "mob", mobInfo = t.mobInfo, title = q.title, raw = t.raw }
-                    elseif t.kind == "convert" then
-                        return { action = "convert", title = q.title, raw = t.raw }
-                    elseif t.field then
-                        return { action = "field", field = t.field, useGoo = t.useGoo, npc = q.npc, title = q.title, raw = t.raw }
-                    elseif t.kind == "token" or t.kind == "pollen" then
-                        return { action = "field", field = Config.SelectedField, useGoo = t.useGoo, npc = q.npc, title = q.title, raw = t.raw, anyField = true }
-                    end
+        if not q.complete and (not State.LastCompletedNPC or q.npc ~= State.LastCompletedNPC) then
+            table.insert(ordered, q)
+        end
+    end
+    for _, q in ipairs(State.ActiveQuests) do
+        if not q.complete and State.LastCompletedNPC and q.npc == State.LastCompletedNPC then
+            table.insert(ordered, q)
+        end
+    end
+
+    for _, q in ipairs(ordered) do
+        for _, t in ipairs(q.tasks) do
+            if not t.done and t.kind ~= "feed" then
+                if t.kind == "mob" and t.mobInfo then
+                    return { action = "mob", mobInfo = t.mobInfo, npc = q.npc, title = q.title, raw = t.raw }
+                elseif t.kind == "convert" then
+                    return { action = "convert", npc = q.npc, title = q.title, raw = t.raw }
+                elseif t.field then
+                    return { action = "field", field = t.field, useGoo = t.useGoo, npc = q.npc, title = q.title, raw = t.raw }
+                elseif t.kind == "token" or t.kind == "pollen" then
+                    return { action = "field", field = Config.SelectedField, useGoo = t.useGoo, npc = q.npc, title = q.title, raw = t.raw, anyField = true }
                 end
             end
         end
@@ -1963,10 +1986,22 @@ task.spawn(function()
                 local questHandled = false
                 if questAction then
                     if questAction.action == "claim" then
-                        State.QuestStatus = "Сдаю: " .. tostring(questAction.npc)
-                        local claimed = QuestSystem.InteractNPC(questAction.npc, "Сдаю квест")
-                        State.LastNPCClaimTick[questAction.npc] = os.clock()
-                        if claimed then State.LastQuestScanTick = 0 end
+                        local bear = questAction.npc
+                        State.QuestStatus = "Сдаю: " .. tostring(bear)
+                        local claimed = QuestSystem.InteractNPC(bear, "Сдаю квест")
+                        State.LastNPCClaimTick[bear] = os.clock()
+                        if claimed then
+                            -- Сразу берём новый квест у ЭТОГО ЖЕ медведя, пока стоим на его круге
+                            if Config.AutoTakeQuests then
+                                task.wait(0.65)
+                                State.QuestStatus = "Беру новый квест: " .. tostring(bear)
+                                QuestSystem.InteractNPC(bear, "Беру новый квест")
+                                State.LastNPCTakeTick[bear] = os.clock()
+                            end
+                            -- Переходим к квесту ДРУГОГО медведя
+                            State.LastCompletedNPC = bear
+                            State.LastQuestScanTick = 0
+                        end
                         questHandled = true
                     elseif questAction.action == "take" then
                         State.QuestStatus = "Беру квест: " .. tostring(questAction.npc)
