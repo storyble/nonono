@@ -229,6 +229,8 @@ local State = {
     LastGumdropsTick    = 0,
     LastSproutPos       = nil,
     LastSproutLootUntil = 0,
+    SproutPopTime       = 0,
+    LastSproutEmptyTicks = 0,
     LastSproutHardStop  = 0,
     RetreatingLowHP     = false,
     LastSprinklerPos  = nil,
@@ -2381,7 +2383,10 @@ task.spawn(function()
                                 -- Ждём ещё 3.5с, чтобы пчёлы полностью донесли и переработали остатки мёда
                                 local finishWait = os.clock()
                                 while State.Running and IsAnyModeActive() and IsAlive() and (os.clock() - finishWait) < 3.5 do
-                                    if TryEvadeMobs() then break end
+                                    if TryEvadeMobs() then
+                                    gotAnyToken = true
+                                    break
+                                end
                                     local rem = math.max(0, 3.5 - (os.clock() - finishWait))
                                     State.Status = string.format("Улей: дожидаюсь пчёл (%.1fс)", rem)
                                     task.wait(0.15)
@@ -2546,18 +2551,26 @@ task.spawn(function()
                 if sprout then
                     local now = os.clock()
                     State.LastSproutPos = Movement.GetGroundPointNear(sprout.pos, 4)
-                    State.LastSproutLootUntil = now + 10.0
-                    State.LastSproutHardStop = now + 18.0
+                    State.LastSproutLootUntil = now + 12.0
+                    State.LastSproutHardStop = now + 22.0
+                    State.SproutPopTime = 0
+                    State.LastSproutEmptyTicks = 0
                     lootCenterPos = State.LastSproutPos
                 elseif Config.AutoSprouts and State.LastSproutPos
                     and os.clock() < State.LastSproutLootUntil
                     and os.clock() < (State.LastSproutHardStop or 0) then
                     lootCenterPos = State.LastSproutPos
                     isPostPopLoot = true
+                    if State.SproutPopTime == 0 then
+                        State.SproutPopTime = os.clock()
+                        State.LastSproutEmptyTicks = 0
+                    end
                 else
                     State.LastSproutPos = nil
                     State.LastSproutLootUntil = 0
                     State.LastSproutHardStop = 0
+                    State.SproutPopTime = 0
+                    State.LastSproutEmptyTicks = 0
                 end
 
                 if lootCenterPos then
@@ -2622,11 +2635,23 @@ task.spawn(function()
                             end
                         end
 
-                        if isPostPopLoot and (not gotAnyToken) then
-                            -- Достижимые токены вокруг лопнувшего ростка собраны — возвращаемся к фарму/конверту
-                            State.LastSproutPos = nil
-                            State.LastSproutLootUntil = 0
-                            State.LastSproutHardStop = 0
+                        if isPostPopLoot and gotAnyToken then
+                            State.LastSproutEmptyTicks = 0
+                        elseif isPostPopLoot and (not gotAnyToken) then
+                            State.LastSproutEmptyTicks = (State.LastSproutEmptyTicks or 0) + 1
+                            local sincePop = os.clock() - (State.SproutPopTime or os.clock())
+                            -- В BSS жетоны ростка вылетают вверх и падают на поле 1–2.5с:
+                            -- ждём минимум 3.2с после взрыва и 6 пустых проверок подряд!
+                            if sincePop >= 3.2 and State.LastSproutEmptyTicks >= 6 then
+                                State.LastSproutPos = nil
+                                State.LastSproutLootUntil = 0
+                                State.LastSproutHardStop = 0
+                                State.SproutPopTime = 0
+                                State.LastSproutEmptyTicks = 0
+                            else
+                                State.Status = string.format("Росток: жду выпадения жетонов (%.1fс)", math.max(0, 3.2 - sincePop))
+                                task.wait(0.22)
+                            end
                         elseif (not gotAnyToken) and (not isPostPopLoot) then
                             State.Status = "Росток: фарм"
                             local ang = os.clock() * 2.1
